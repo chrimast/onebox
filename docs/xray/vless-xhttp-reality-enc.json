@@ -1,0 +1,42 @@
+{
+  "_comment": "Xray >= 26.9.x。占位符 <...> 由 OneBox 生成：UUID=xray uuid；PRIV/PUB=xray x25519（PublicKey 行名为 'Password (PublicKey)'）；DEC/ENC=xray vlessenc 同一组的 decryption/encryption；SHORTID=openssl rand -hex 4。2026-12-06 在 Xray 26.11.9 回环实测，xhttp mode 为 stream-one/packet-up/stream-up/auto 时均可用。",
+  "server": {
+    "log": { "loglevel": "warning" },
+    "inbounds": [{
+      "tag": "kns-<id>",
+      "listen": "::",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "<UUID>", "flow": "xtls-rprx-vision" }],
+        "decryption": "<DEC mlkem768x25519plus.native.600s.…>"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "target": "<SNI>:443",
+          "serverNames": ["<SNI>"],
+          "privateKey": "<PRIV>",
+          "shortIds": ["<SHORTID>"]
+        },
+        "xhttpSettings": { "path": "/<PATH>", "mode": "auto", "xPaddingBytes": "100-1000" }
+      }
+    }],
+    "outbounds": [{ "protocol": "freedom" }]
+  },
+  "client_outbound": {
+    "protocol": "vless",
+    "settings": { "vnext": [{ "address": "<HOST>", "port": 443, "users": [{
+      "id": "<UUID>", "flow": "xtls-rprx-vision",
+      "encryption": "<ENC mlkem768x25519plus.native.0rtt.…>"
+    }] }] },
+    "streamSettings": {
+      "network": "xhttp",
+      "security": "reality",
+      "realitySettings": { "serverName": "<SNI>", "fingerprint": "chrome", "publicKey": "<PUB>", "shortId": "<SHORTID>" },
+      "xhttpSettings": { "path": "/<PATH>", "mode": "auto", "xPaddingBytes": "100-1000" }
+    }
+  },
+  "share_url": "vless://<UUID>@<HOST>:443?encryption=<ENC>&flow=xtls-rprx-vision&security=reality&sni=<SNI>&fp=chrome&pbk=<PUB>&sid=<SHORTID>&type=xhttp&path=%2F<PATH>&mode=auto&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D#<TAG>"
+}

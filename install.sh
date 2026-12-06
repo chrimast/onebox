@@ -112,6 +112,9 @@ KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
 ONEBOX_SCRIPT_VERSION="1.0.12"
 KNS_ADAPTER_VERSION="1.8.0"
+XRAY_BIN="/usr/local/lib/onebox/xray"
+XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
+XRAY_SERVICE="onebox-xray"
 DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
 
@@ -1420,6 +1423,233 @@ install_kernel() {
         done_ok=1
         printf '==> 内核 v%s 安装完毕！\n' "$ver"
     )
+}
+
+xray_ok() {
+    [ -x "$XRAY_BIN" ] || return 1
+    ( "$XRAY_BIN" version ) 2>/dev/null | grep -qE '^Xray [0-9]+\.[0-9]+\.[0-9]+'
+}
+
+xray_current_version() {
+    ( "$XRAY_BIN" version ) 2>/dev/null | sed -n '1s/^Xray \([0-9][0-9.]*\).*/\1/p'
+}
+
+require_xray_binary() {
+    local bin="${1:-$XRAY_BIN}"
+    if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+        printf '[错误] Xray 内核不存在或不可执行：%s。请执行 onebox update --core xray。\n' "$bin" >&2
+        return 1
+    fi
+}
+
+check_xray_config() {
+    local config="$1" bin="${2:-$XRAY_BIN}"
+    require_xray_binary "$bin" || return 1
+    "$bin" run -test -c "$config"
+}
+
+get_latest_xray_version() {
+    local tag
+    tag=$(http_get "https://api.github.com/repos/XTLS/Xray-core/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null) || return 1
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s\n' "${tag#v}"
+}
+
+xray_asset_name() {
+    local arch
+    case "$SB_ARCH" in
+        amd64) arch=64 ;;
+        arm64) arch=arm64-v8a ;;
+        386) arch=32 ;;
+        armv7) arch=arm32-v7a ;;
+        armv6) arch=arm32-v6 ;;
+        riscv64|s390x|ppc64le) arch="$SB_ARCH" ;;
+        *) printf '[错误] Xray 不支持此架构：%s。\n' "$SB_ARCH" >&2; return 1 ;;
+    esac
+    XRAY_ASSET="Xray-linux-${arch}.zip"
+}
+
+download_xray_archive() {
+    local ver="$1" d="$2" base digest actual
+    xray_asset_name || return 1
+    base="https://github.com/XTLS/Xray-core/releases/download/v${ver}"
+    fetch_url "$base/$XRAY_ASSET" "$d/archive.zip" || return 1
+    fetch_url "$base/$XRAY_ASSET.dgst" "$d/archive.dgst" || return 1
+    digest=$(sed -n 's/^SHA2-256= *\([0-9a-f]\{64\}\).*$/\1/p' "$d/archive.dgst" | head -n 1)
+    [ -n "$digest" ] || { echo '[错误] 无法读取 Xray 发行包的 SHA-256 摘要。' >&2; return 1; }
+    actual=$(sha256sum "$d/archive.zip") || return 1
+    [ "${actual%% *}" = "$digest" ] || { echo '[错误] Xray 下载包 SHA-256 校验失败。' >&2; return 1; }
+}
+
+init_xray_config() {
+    [ ! -e "$XRAY_CONFIG_FILE" ] || return 0
+    mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || return 1
+    ( umask 077; cat > "$XRAY_CONFIG_FILE" <<'EOF'
+{"log":{"loglevel":"warning"},"inbounds":[],"outbounds":[{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}],"routing":{"rules":[{"type":"field","ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"block"}]}}
+EOF
+    ) || return 1
+}
+
+xray_service_ctl() {
+    local action="$1"
+    if [ "$SERVICE_MANAGER" = openrc ]; then rc-service "$XRAY_SERVICE" "$action"; else systemctl "$action" "$XRAY_SERVICE"; fi
+}
+
+install_xray() {
+    local ver="$1"
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '[错误] Xray 版本格式应为 x.y.z。\n' >&2; return 1; }
+    ensure_deps curl wget tar gzip sha256sum unzip || return 1
+    (
+        umask 077
+        local d newbin active=0 touched=0 done_ok=0 xray_tx_owner="$BASHPID" service_before
+        mkdir -p /usr/local/lib/onebox || exit 1
+        d=$(mktemp -d /usr/local/lib/onebox/.xray-tx.XXXXXX) || exit 1
+        xray_tx_finish() {
+            local rc=$? failed=0
+            [ "$BASHPID" = "$xray_tx_owner" ] || return 0
+            trap - EXIT
+            trap '' HUP INT TERM
+            if [ "$touched" = 1 ] && [ "$done_ok" = 0 ]; then
+                if [ -f "$d/old" ]; then mv -f "$d/old" "$XRAY_BIN" || failed=1; else rm -f "$XRAY_BIN" || failed=1; fi
+                if [ "$failed" = 0 ] && [ "$active" = 1 ]; then
+                    xray_service_ctl start || failed=1
+                fi
+            fi
+            if [ "$failed" = 1 ]; then
+                printf 'Xray 或服务恢复失败，恢复记录保留: %s\n' "$d" >&2
+                exit 1
+            fi
+            rm -rf "$d"
+            exit "$rc"
+        }
+        trap xray_tx_finish EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        service_before=$(managed_service_state "$XRAY_SERVICE" 2>/dev/null) || service_before=unknown
+        [ "$service_before" = active ] && active=1
+        if [ -e "$XRAY_BIN" ]; then cp -p "$XRAY_BIN" "$d/old" || exit 1; fi
+        run_step "[1/4] 下载 Xray v${ver} (${SB_ARCH})" download_xray_archive "$ver" "$d" || exit 1
+        mkdir "$d/extract" || exit 1
+        run_step "[2/4] 解压 Xray" unzip -o -q "$d/archive.zip" xray -d "$d/extract" || exit 1
+        newbin="$d/extract/xray"
+        [ -f "$newbin" ] && [ ! -L "$newbin" ] && chown 0:0 "$newbin" && chmod 755 "$newbin" || exit 1
+        run_step "[3/4] 验证 Xray 运行" "$newbin" version || exit 1
+        if [ -f "$XRAY_CONFIG_FILE" ]; then
+            run_step "检查现有 Xray 配置兼容性" check_xray_config "$XRAY_CONFIG_FILE" "$newbin" || exit 1
+        fi
+        touched=1
+        if [ "$active" = 1 ]; then run_step "停止旧 Xray" xray_service_ctl stop || exit 1; fi
+        run_step "[4/4] 安装 Xray" mv -f "$newbin" "$XRAY_BIN" || exit 1
+        [ "$(xray_current_version)" = "$ver" ] || { printf '[错误] 安装后的 Xray 版本与目标不一致。\n' >&2; exit 1; }
+        if [ "$active" = 1 ]; then run_step "启动并检查 Xray 服务" restart_xray_service || exit 1; fi
+        done_ok=1
+        printf '==> Xray v%s 安装完毕！\n' "$ver"
+    )
+}
+
+write_xray_service() {
+    local service_tmp
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        [ ! -e "/etc/init.d/$XRAY_SERVICE" ] && [ ! -L "/etc/init.d/$XRAY_SERVICE" ] || return 0
+        service_tmp=$(mktemp "/etc/init.d/$XRAY_SERVICE.tmp.XXXXXX") || return 1
+        SB_OWNED_TEMP_FILES+=("$service_tmp")
+        cat > "$service_tmp" <<'EOF' || { rm -f "$service_tmp"; return 1; }
+#!/sbin/openrc-run
+name="onebox-xray"
+command="/usr/local/lib/onebox/xray"
+command_args="run -c /etc/onebox/xray.json"
+command_background=true
+pidfile="/var/run/onebox-xray.pid"
+rc_ulimit="-n 65535"
+depend() { need net; }
+EOF
+        chmod 755 "$service_tmp" && mv -f "$service_tmp" "/etc/init.d/$XRAY_SERVICE" || { rm -f "$service_tmp"; return 1; }
+    else
+        [ ! -e "/etc/systemd/system/$XRAY_SERVICE.service" ] && [ ! -L "/etc/systemd/system/$XRAY_SERVICE.service" ] || return 0
+        service_tmp=$(mktemp "/etc/systemd/system/$XRAY_SERVICE.service.tmp.XXXXXX") || return 1
+        SB_OWNED_TEMP_FILES+=("$service_tmp")
+        cat > "$service_tmp" <<'EOF' || { rm -f "$service_tmp"; return 1; }
+[Unit]
+Description=Xray service (OneBox)
+Wants=network-online.target
+After=network.target network-online.target
+[Service]
+ExecStart=/usr/local/lib/onebox/xray run -c /etc/onebox/xray.json
+Restart=on-failure
+RestartSec=10s
+LimitNOFILE=infinity
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "$service_tmp" && mv -f "$service_tmp" "/etc/systemd/system/$XRAY_SERVICE.service" || { rm -f "$service_tmp"; return 1; }
+    fi
+}
+
+wait_xray_ready() {
+    local sockets state pid properties key value port net _s _r _q endpoint _p owner missing ports
+    local deadline=$((SECONDS+10))
+    local -A listeners=()
+    ports=$(jq -r '.inbounds[] | select(.port != null) | .port' "$XRAY_CONFIG_FILE") || return 1
+    sockets=$(mktemp "$CONFIG_DIR/.xray-ready.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$sockets")
+    while :; do
+        state=''; pid=''; listeners=(); missing=''
+        if [ "$SERVICE_MANAGER" = openrc ]; then
+            if rc-service "$XRAY_SERVICE" status >/dev/null 2>&1; then
+                state=active
+                [ ! -r "/var/run/$XRAY_SERVICE.pid" ] || read -r pid < "/var/run/$XRAY_SERVICE.pid"
+            fi
+        else
+            properties=$(systemctl show "$XRAY_SERVICE" -p ActiveState -p MainPID) || return 1
+            while IFS='=' read -r key value; do
+                case "$key" in ActiveState) state="$value" ;; MainPID) pid="$value" ;; esac
+            done <<< "$properties"
+        fi
+        if [ "$state" = active ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            # -t only: columns are State Recv-Q Send-Q Local Peer Process (no Netid).
+            ss -H -lntp > "$sockets" || { printf '[错误] 无法读取本机监听端口。\n' >&2; return 1; }
+            while read -r _s _r _q endpoint _p owner; do
+                [[ "$owner" == *"pid=$pid,"* ]] || continue
+                port="${endpoint##*:}"
+                [[ "$port" =~ ^[0-9]+$ ]] && listeners["$port"]=1
+            done < "$sockets"
+            for port in $ports; do
+                [ "${listeners["$port"]:-0}" = 1 ] || missing+=" tcp/$port"
+            done
+            if [ -z "$missing" ]; then rm -f -- "$sockets"; return 0; fi
+        fi
+        [ "$SECONDS" -lt "$deadline" ] || break
+        sleep 1
+    done
+    printf '[错误] Xray 在 10 秒内未就绪（状态=%s，未确认监听:%s）。\n' "${state:-未知}" "${missing:- 无有效主进程}" >&2
+    rm -f -- "$sockets"
+    return 1
+}
+
+restart_xray_service() {
+    local count
+    if ! count=$(jq -r 'if (.inbounds | type) == "array" then (.inbounds | length) else error("invalid inbounds") end' "$XRAY_CONFIG_FILE" 2>/dev/null); then
+        printf '%s\n' 'Xray 配置无法读取或已损坏，拒绝操作服务。' >&2
+        return 1
+    fi
+    if [ "$count" -eq 0 ]; then
+        stop_managed_service "$XRAY_SERVICE" || return 1
+        printf '[提示] 暂无 Xray 节点，无需启动服务。\n'
+        return 0
+    fi
+    check_xray_config "$XRAY_CONFIG_FILE" || return 1
+    ensure_deps ss || return 1
+    write_xray_service || return 1
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        rc-update add "$XRAY_SERVICE" default || return 1
+        rc-service "$XRAY_SERVICE" restart || return 1
+    else
+        systemctl daemon-reload || return 1
+        systemctl enable "$XRAY_SERVICE" >/dev/null 2>&1 || return 1
+        systemctl restart "$XRAY_SERVICE" || return 1
+    fi
+    wait_xray_ready
 }
 
 install_packages() {
@@ -4522,7 +4752,7 @@ other_manage() {
 
 stop_managed_service() {
     local svc="$1" state
-    [[ "$svc" == onebox || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
+    [[ "$svc" == onebox || "$svc" == "$XRAY_SERVICE" || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
     if [ "$SERVICE_MANAGER" = openrc ]; then
         if [ ! -e "/etc/init.d/$svc" ]; then
             [ ! -e "/etc/runlevels/default/$svc" ] && [ ! -L "/etc/runlevels/default/$svc" ]
@@ -4744,7 +4974,7 @@ uninstall_all() {
         ensure_deps jq sha256sum || return 1
         load_secrets || return 1
         local svc
-        local -a services=(onebox) registered=()
+        local -a services=(onebox "$XRAY_SERVICE") registered=()
         IFS=',' read -r -a registered <<< "${ARGO_SERVICES:-}"
         for svc in "${registered[@]}"; do
             [ -n "$svc" ] || continue
@@ -4780,7 +5010,7 @@ uninstall_all() {
         done
         if [ "$SERVICE_MANAGER" != openrc ]; then systemctl daemon-reload || return 1; fi
         if [ "$SERVICE_MANAGER" = openrc ]; then
-            rm -f /var/run/onebox.pid || return 1
+            rm -f /var/run/onebox.pid "/var/run/$XRAY_SERVICE.pid" || return 1
             for svc in "${registered[@]}"; do
                 [ -z "$svc" ] || rm -f -- "/var/run/$svc.pid" || return 1
             done
@@ -5464,7 +5694,7 @@ onebox -n 使用上述默认安装。
   doctor           只读体检：程序、配置 JSON、服务、隧道和证书
   logs             最近 80 行服务日志（systemd），--source install 查看安装步骤日志
   start | stop | restart
-  update           更新 sing-box 内核（--version latest 或 x.y.z）
+  update           更新 sing-box 内核（--version latest 或 x.y.z）；--core xray 安装/更新 Xray 内核
   update-script    从项目 GitHub main 分支更新管理脚本
   cert             生成/申请证书（--cert self|real）
   outbound         设置出站（--strategy auto|ipv4_only|ipv6_only）
@@ -5523,7 +5753,7 @@ parse_cli() {
     CLI_VERSION=latest CLI_VALIDATION=dns CLI_HTTP01_READY=0 CLI_ADDRESS=""
     CLI_FIREWALL=y CLI_EDGE="" CLI_STRATEGY="" CLI_RESTORE_BBR=1
     CLI_LINES=80 CLI_LOG_SOURCE=service
-    CLI_HOP_PORTS="" CLI_HOP_INTERVAL=30 CLI_LINK_FORMAT=uri
+    CLI_HOP_PORTS="" CLI_HOP_INTERVAL=30 CLI_LINK_FORMAT=uri CLI_CORE=sing-box
     local option value
     local -a used_options=()
     while [ "$#" -gt 0 ]; do
@@ -5534,7 +5764,7 @@ parse_cli() {
             -y|--yes) ASSUME_YES=1 ;;
             --http01-ready) CLI_HTTP01_READY=1; used_options+=("$option") ;;
             --keep-bbr) CLI_RESTORE_BBR=0; used_options+=("$option") ;;
-            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format)
+            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "选项 $option 缺少值。" 2
                 value="$1"; shift
                 [ -n "$value" ] || die "选项 $option 不能为空。" 2
@@ -5568,6 +5798,7 @@ parse_cli() {
                     --hop-ports) CLI_HOP_PORTS="$value" ;;
                     --hop-interval) CLI_HOP_INTERVAL="$value" ;;
                     --format) CLI_LINK_FORMAT="$value" ;;
+                    --core) CLI_CORE="$value" ;;
                     --firewall) case "$value" in auto) CLI_FIREWALL=y ;; skip) CLI_FIREWALL=n ;; *) die '--firewall 只能是 auto 或 skip。' 2 ;; esac ;;
                 esac ;;
             -*) die "未知选项：$option" 2 ;;
@@ -5598,7 +5829,7 @@ parse_cli() {
         case "$CLI_COMMAND:$option" in
             add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|uninstall:--keep-bbr) ;;
             logs:--lines|logs:--source|logs:--tag) ;;
-            add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
+            update:--core|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
             add:--sni-region|add:--sni-category|add:--sni-hosts|add:--sni-jobs|add:--sni-samples|add:--sni-timeout) ;;
             *) die "命令 $CLI_COMMAND 不接受选项 $option。" 2 ;;
         esac
@@ -5610,6 +5841,7 @@ parse_cli() {
     [ -z "$CLI_PORT" ] || { [[ "$CLI_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$CLI_PORT" -le 65535 ]; } || die '端口必须为 1–65535 的整数。' 2
     [[ "$CLI_HOP_INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$CLI_HOP_INTERVAL" -ge 5 ] && [ "$CLI_HOP_INTERVAL" -le 3600 ] || die '--hop-interval 必须为 5–3600 秒。' 2
     case "$CLI_LINK_FORMAT" in uri|mihomo|sing-box) ;; *) die '--format 只能为 uri、mihomo 或 sing-box。' 2 ;; esac
+    case "$CLI_CORE" in sing-box|xray) ;; *) die '--core 只能为 sing-box 或 xray。' 2 ;; esac
     if [ "$CLI_LINK_FORMAT" != uri ]; then [ -n "$CLI_TAG" ] || die '配置片段导出需要 --tag。' 2; fi
     if [ -n "$CLI_HOP_PORTS" ] && [ "$CLI_HOP_PORTS" != off ]; then
         valid_hopping_range "$CLI_HOP_PORTS" || die '--hop-ports 必须为 START-END（1–65535，起点小于终点）。' 2
@@ -5710,7 +5942,7 @@ cli_outbound() {
 
 managed_service_state() {
     local svc="$1" state rc=0
-    [[ "$svc" == onebox || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
+    [[ "$svc" == onebox || "$svc" == "$XRAY_SERVICE" || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
     if [ "$SERVICE_MANAGER" = openrc ]; then
         if [ ! -e "/etc/init.d/$svc" ] && [ ! -L "/etc/init.d/$svc" ]; then
             printf 'not-installed\n'; return 0
@@ -5745,7 +5977,25 @@ cli_status() {
     state=$(managed_service_state onebox)
     printf 'service: %s\n' "$state"
     [ "$state" = active ] || rc=1
+    # Xray is optional: report it only when installed, and never fail status for its absence.
+    if [ -e "$XRAY_BIN" ] || [ "$(managed_service_state "$XRAY_SERVICE")" != not-installed ]; then
+        if xray_ok; then printf 'xray: %s\n' "$(xray_current_version)"
+        else printf 'xray: 无法运行\n'; rc=1; fi
+        state=$(managed_service_state "$XRAY_SERVICE")
+        printf 'xray-service: %s\n' "$state"
+        if [ "$state" != active ] && [ -r "$XRAY_CONFIG_FILE" ] &&
+           [ "$(jq -r '.inbounds | length' "$XRAY_CONFIG_FILE" 2>/dev/null || echo 0)" != 0 ]; then rc=1; fi
+    fi
     return "$rc"
+}
+
+cli_update_xray() {
+    local version="$CLI_VERSION"
+    ensure_deps curl wget jq tar gzip sha256sum unzip ss || return 1
+    [ "$version" != latest ] || version=$(get_latest_xray_version)
+    [ -n "$version" ] || { echo '[错误] 无法取得 Xray 最新版本；请指定 --version。' >&2; return 1; }
+    install_xray "$version" || return 1
+    init_xray_config
 }
 
 cli_doctor() {
@@ -7015,6 +7265,7 @@ cli_dispatch() {
             mkdir -p "$CONFIG_DIR" "$CERT_DIR" && chmod 700 "$CONFIG_DIR" "$CERT_DIR" || return 1
             if [ "$CLI_CERT" = self ]; then generate_self_cert; else apply_real_cert; fi ;;
         *)
+            if [ "$CLI_COMMAND" = update ] && [ "$CLI_CORE" = xray ]; then cli_update_xray; return $?; fi
             require_config || return 1
             case "$CLI_COMMAND" in
                 list)
