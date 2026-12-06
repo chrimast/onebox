@@ -119,6 +119,7 @@ DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
 
 KERNEL_TMP_DIR=""
+XRAY_TX_DIR=""
 declare -a SB_OWNED_TEMP_FILES=()
 declare -a SB_OWNED_TEMP_DIRS=()
 
@@ -148,6 +149,9 @@ cleanup_on_exit() {
     if [ -n "${CONFIG_TX_DIR:-}" ] && [ "${CONFIG_TX_RECOVERING:-0}" != 1 ]; then
         CONFIG_TX_RECOVERING=1
         restore_config_and_service || printf '事务恢复失败，备份保留: %s\n' "$CONFIG_TX_DIR" >&2
+    fi
+    if [ -n "${XRAY_TX_DIR:-}" ]; then
+        xray_tx_rollback || printf 'Xray 事务恢复失败，备份保留: %s\n' "$XRAY_TX_DIR" >&2
     fi
     [ -n "$KERNEL_TMP_DIR" ] && rm -rf "$KERNEL_TMP_DIR" 2>/dev/null
     local owned_temp
@@ -441,6 +445,18 @@ upgrade_config_schema() {
 }
 
 check_port_in_config() {
+    check_port_in_singbox_config "$@" || check_port_in_xray_config "$@"
+}
+
+check_port_in_xray_config() {
+    local port="$1" proto="${2:-both}" exclude_tag="${3:-}"
+    [ -f "$XRAY_CONFIG_FILE" ] || return 1
+    # Xray nodes managed here (VLESS + XHTTP/Reality) are TCP only.
+    [ "$proto" != udp ] || return 1
+    jq -e --argjson p "$port" --arg ex "$exclude_tag" 'any(.inbounds[]?; .port == $p and .tag != $ex)' "$XRAY_CONFIG_FILE" >/dev/null 2>&1
+}
+
+check_port_in_singbox_config() {
     local port="$1"
     local proto="${2:-both}"
     local exclude_tag="${3:-}"
@@ -557,8 +573,8 @@ load_secrets() {
     for key in $(compgen -A variable); do
         case "$key" in
             REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) unset "$key" || return 1 ;;
-            REALITY_PUB_*|ARGO_IP_*|ARGO_DOMAIN_*)
-                [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
+            REALITY_PUB_*|ARGO_IP_*|ARGO_DOMAIN_*|XRAY_PUB_*|XRAY_ENC_*)
+                [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
         esac
     done
     [ -f "$SECRETS_FILE" ] || return 0
@@ -569,7 +585,7 @@ load_secrets() {
         val="${BASH_REMATCH[2]}"
         case "$key" in
             REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) ;;
-            *) [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN)_[0-9]+$ ]] || continue ;;
+            *) [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] || continue ;;
         esac
         printf -v "$key" '%s' "$val" || return 1
     done < "$SECRETS_FILE"
@@ -1443,9 +1459,9 @@ require_xray_binary() {
 }
 
 check_xray_config() {
-    local config="$1" bin="${2:-$XRAY_BIN}"
+    local config="$1" bin="${2:-$XRAY_BIN}" out
     require_xray_binary "$bin" || return 1
-    "$bin" run -test -c "$config"
+    out=$("$bin" run -test -c "$config" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
 }
 
 get_latest_xray_version() {
@@ -1650,6 +1666,224 @@ restart_xray_service() {
         systemctl restart "$XRAY_SERVICE" || return 1
     fi
     wait_xray_ready
+}
+
+xray_has_tag() {
+    [ -f "$XRAY_CONFIG_FILE" ] && jq -e --arg tag "$1" 'any(.inbounds[]?; .tag == $tag)' "$XRAY_CONFIG_FILE" >/dev/null 2>&1
+}
+
+xray_list() {
+    local tag="${1:-}"
+    [ -f "$XRAY_CONFIG_FILE" ] || return 0
+    jq -r --arg tag "$tag" '.inbounds[]? | select(.tag != null and ($tag == "" or .tag == $tag))
+        | [.tag, (.protocol + "/" + (.streamSettings.network // "tcp")), (.port | tostring)] | @tsv' "$XRAY_CONFIG_FILE"
+}
+
+apply_xray_jq() {
+    local filter="$1" tmp
+    shift
+    tmp=$(mktemp "${XRAY_CONFIG_FILE}.tmp.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$tmp")
+    if jq "$@" "$filter" "$XRAY_CONFIG_FILE" > "$tmp" &&
+       jq -e 'type == "object" and (.inbounds | type == "array")' "$tmp" >/dev/null &&
+       chmod 600 "$tmp" && mv -f "$tmp" "$XRAY_CONFIG_FILE"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    printf '%s\n' 'Xray 配置生成或写入失败，原文件未主动删除。' >&2
+    return 1
+}
+
+# Xray config + secrets transaction (independent from the sing-box one).
+xray_tx_begin() {
+    local d state
+    [ -z "${XRAY_TX_DIR:-}" ] || { printf '%s\n' '上一次 Xray 配置事务尚未结束，拒绝覆盖备份。' >&2; return 1; }
+    d=$(mktemp -d "$CONFIG_DIR/.xray-transaction.XXXXXX") || return 1
+    if ! cp -p "$XRAY_CONFIG_FILE" "$d/xray.json"; then rm -rf "$d"; return 1; fi
+    if [ -e "$SECRETS_FILE" ]; then
+        cp -p "$SECRETS_FILE" "$d/secrets" || { rm -rf "$d"; return 1; }
+    else
+        touch "$d/secrets.absent" || { rm -rf "$d"; return 1; }
+    fi
+    state=$(managed_service_state "$XRAY_SERVICE" 2>/dev/null) || state=unknown
+    printf '%s\n' "$state" > "$d/state" || { rm -rf "$d"; return 1; }
+    XRAY_TX_DIR="$d"
+}
+
+xray_tx_commit() {
+    [ -n "${XRAY_TX_DIR:-}" ] || return 0
+    rm -rf "$XRAY_TX_DIR" || return 1
+    XRAY_TX_DIR=""
+}
+
+xray_tx_rollback() {
+    local d="${XRAY_TX_DIR:-}" state tmp
+    [ -n "$d" ] && [ -f "$d/xray.json" ] || { printf '%s\n' '缺少完整 Xray 事务备份，拒绝不完整恢复。' >&2; return 1; }
+    tmp=$(mktemp "${XRAY_CONFIG_FILE}.restore.XXXXXX") || return 1
+    if ! cp -p "$d/xray.json" "$tmp" || ! mv -f "$tmp" "$XRAY_CONFIG_FILE"; then rm -f "$tmp"; return 1; fi
+    if [ -f "$d/secrets.absent" ]; then
+        rm -f "$SECRETS_FILE" || return 1
+    else
+        tmp=$(mktemp "${SECRETS_FILE}.restore.XXXXXX") || return 1
+        if ! cp -p "$d/secrets" "$tmp" || ! mv -f "$tmp" "$SECRETS_FILE"; then rm -f "$tmp"; return 1; fi
+    fi
+    IFS= read -r state < "$d/state" || state=unknown
+    if [ "$state" = active ]; then restart_xray_service || return 1
+    else stop_managed_service "$XRAY_SERVICE" || return 1; fi
+    rm -rf "$d" || return 1
+    XRAY_TX_DIR=""
+}
+
+xray_unique_tag() {
+    local tag="$1" n=2 base="$1"
+    while xray_has_tag "$tag" || { [ -f "$CONFIG_FILE" ] && jq -e --arg tag "$tag" 'any(.inbounds[]?; .tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; }; do
+        tag="${base}-${n}"; n=$((n + 1))
+    done
+    printf '%s\n' "$tag"
+}
+
+add_xray_node() {
+    local PORT TAG UUID SNI PK PUB SID DEC ENC XPATH XMODE XPAD LISTEN keys out idx host base ip=""
+    load_secrets || return 1
+    if [ -n "${CLI_PORT:-}" ]; then PORT="$CLI_PORT"; else PORT=$(rand_port) || return 1; fi
+    if check_port "$PORT" tcp; then printf '[错误] 端口 %s 已被占用！\n' "$PORT" >&2; return 1; fi
+
+    host=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/-\+/-/g; s/^-//; s/-$//')
+    [ -n "$host" ] || host=vps
+    base="${CLI_TAG:-vless-xhttp-${host}}"
+    if [ -n "${CLI_TAG:-}" ]; then
+        if xray_has_tag "$CLI_TAG" || { [ -f "$CONFIG_FILE" ] && jq -e --arg tag "$CLI_TAG" 'any(.inbounds[]?; .tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; }; then
+            printf '[错误] 节点名称已存在：%s\n' "$CLI_TAG" >&2; return 1
+        fi
+        TAG="$CLI_TAG"
+    else
+        TAG=$(xray_unique_tag "$base") || return 1
+    fi
+
+    UUID="${CLI_UUID:-}"
+    [ -n "$UUID" ] || UUID=$("$XRAY_BIN" uuid 2>/dev/null) || return 1
+    resolve_reality_sni SNI || return 1
+    keys=$("$XRAY_BIN" x25519 2>/dev/null) || return 1
+    PK=$(printf '%s\n' "$keys" | awk -F': *' 'tolower($1) ~ /^private ?key$/ {print $2; exit}')
+    PUB=$(printf '%s\n' "$keys" | awk -F': *' 'tolower($1) ~ /public ?key/ {print $2; exit}')
+    SID=$(openssl rand -hex 4 2>/dev/null) || return 1
+    [ -n "$PK" ] && [ -n "$PUB" ] && [ -n "$SID" ] || { printf '%s\n' '[错误] 无法解析 xray x25519 输出。' >&2; return 1; }
+
+    if [ "$CLI_ENC_MODE" = none ]; then
+        DEC=none; ENC=none
+    else
+        out=$("$XRAY_BIN" vlessenc 2>/dev/null) || { printf '%s\n' '[错误] 当前 Xray 不支持 vlessenc，请升级内核。' >&2; return 1; }
+        idx=1; [ "$CLI_ENC_AUTH" != mlkem768 ] || idx=2
+        DEC=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"decryption": "\([^"]*\)".*$/\1/p' | sed -n "${idx}p")
+        ENC=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"encryption": "\([^"]*\)".*$/\1/p' | sed -n "${idx}p")
+        [[ "$DEC" == mlkem768x25519plus.native.* && "$ENC" == mlkem768x25519plus.native.* ]] ||
+            { printf '%s\n' '[错误] 无法解析 xray vlessenc 输出。' >&2; return 1; }
+        DEC="${DEC/.native./.${CLI_ENC_MODE}.}"
+        ENC="${ENC/.native./.${CLI_ENC_MODE}.}"
+    fi
+
+    XPATH="$CLI_XHTTP_PATH"
+    [ -n "$XPATH" ] || XPATH="/$(openssl rand -hex 4)" || return 1
+    XMODE="$CLI_XHTTP_MODE"
+    XPAD="$CLI_PADDING"; [ "$XPAD" != off ] || XPAD=""
+    LISTEN="::"; [ -s /proc/net/if_inet6 ] || LISTEN="0.0.0.0"
+
+    xray_tx_begin || return 1
+    if ! save_secret "XRAY_PUB_${PORT}" "$PUB" || ! save_secret "XRAY_ENC_${PORT}" "$ENC" ||
+       ! apply_xray_jq '.inbounds += [{
+            tag: $tag, listen: $listen, port: $port, protocol: "vless",
+            settings: {clients: [{id: $uuid, flow: "xtls-rprx-vision"}], decryption: $dec},
+            streamSettings: {network: "xhttp", security: "reality",
+              realitySettings: {target: ($sni + ":443"), serverNames: [$sni], privateKey: $pk, shortIds: [$sid]},
+              xhttpSettings: ({path: $path, mode: $mode} + (if $pad != "" then {xPaddingBytes: $pad} else {} end))}}]' \
+            --arg tag "$TAG" --arg listen "$LISTEN" --argjson port "$PORT" --arg uuid "$UUID" --arg dec "$DEC" \
+            --arg sni "$SNI" --arg pk "$PK" --arg sid "$SID" --arg path "$XPATH" --arg mode "$XMODE" --arg pad "$XPAD"; then
+        xray_tx_rollback || return 1
+        return 1
+    fi
+    if ! restart_xray_service; then
+        printf '%s\n' '节点启动失败，正在恢复 Xray 配置。' >&2
+        xray_tx_rollback || return 1
+        return 1
+    fi
+    xray_tx_commit || return 1
+
+    if [ "$CLI_FIREWALL" = y ]; then open_fw_port "$PORT" tcp || return 1; fi
+    printf '[完成] 节点 %s 已创建：VLESS + XHTTP + Reality%s，端口 %s/tcp。\n' "$TAG" "$([ "$ENC" = none ] || printf ' + enc')" "$PORT"
+    get_ip || :
+    ip="$GLOBAL_IP"
+    if [ -n "$ip" ]; then build_xray_share_url "$TAG" "$ip"
+    else printf '[提示] 未取得公网地址，请稍后执行 onebox links --tag %s 或使用 --address。\n' "$TAG" >&2; fi
+}
+
+build_xray_share_url() {
+    local tag="$1" ip="$2" fields port uuid sni sid path mode pad pbk enc extra=""
+    load_secrets || return 1
+    fields=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) |
+        [.port, .settings.clients[0].id, .streamSettings.realitySettings.serverNames[0], .streamSettings.realitySettings.shortIds[0],
+         .streamSettings.xhttpSettings.path, .streamSettings.xhttpSettings.mode, (.streamSettings.xhttpSettings.xPaddingBytes // "")] | @tsv' "$XRAY_CONFIG_FILE") || return 1
+    [ -n "$fields" ] || { printf '[错误] 读取节点 %s 失败。\n' "$tag" >&2; return 1; }
+    IFS=$'\t' read -r port uuid sni sid path mode pad <<< "$fields"
+    local var_pub="XRAY_PUB_${port}" var_enc="XRAY_ENC_${port}"
+    pbk="${!var_pub:-}"; enc="${!var_enc:-}"
+    [ -n "$pbk" ] && [ -n "$enc" ] || { printf '[错误] 缺少节点 %s 的公钥或 enc 记录，无法生成链接。\n' "$tag" >&2; return 1; }
+    [ -z "$pad" ] || extra="&extra=$(url_encode "$(jq -cn --arg p "$pad" '{xPaddingBytes: $p}')")"
+    printf '%s\n' "vless://${uuid}@$(wrap_ipv6 "$ip"):${port}?encryption=${enc}&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=xhttp&path=$(url_encode "$path")&mode=${mode}${extra}#${tag}"
+}
+
+cli_links_xray() {
+    local tag="${1:-}" tags t ip rc=0
+    if [ ! -f "$XRAY_CONFIG_FILE" ]; then
+        [ -z "$tag" ] || { printf '[错误] 未找到节点：%s\n' "$tag" >&2; return 1; }
+        return 0
+    fi
+    if [ -n "$tag" ] && ! xray_has_tag "$tag"; then printf '[错误] 未找到节点：%s\n' "$tag" >&2; return 1; fi
+    [ "$CLI_LINK_FORMAT" = uri ] || { printf '%s\n' '[错误] Xray 节点仅支持 --format uri。' >&2; return 1; }
+    tags=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag != null and ($tag == "" or .tag == $tag)) | .tag' "$XRAY_CONFIG_FILE") || return 1
+    [ -n "$tags" ] || return 0
+    IP_LOOKUP_SKIPPED=0
+    get_ip || :
+    ip="$GLOBAL_IP"
+    if [ "$IP_LOOKUP_SKIPPED" = 1 ] || [ -z "$ip" ]; then
+        printf '%s\n' '[提示] 未取得公网地址，已跳过链接生成；请稍后重试，或用 --address 指定地址。' >&2
+        return 1
+    fi
+    while IFS= read -r t; do build_xray_share_url "$t" "$ip" || rc=1; done <<< "$tags"
+    return "$rc"
+}
+
+del_xray_node() {
+    local tag="$1" port
+    port=$(jq -er --arg tag "$tag" '.inbounds[] | select(.tag == $tag) | .port' "$XRAY_CONFIG_FILE") || return 1
+    load_secrets || return 1
+    xray_tx_begin || return 1
+    if ! apply_xray_jq 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" ||
+       ! remove_secret "XRAY_PUB_${port}" || ! remove_secret "XRAY_ENC_${port}"; then
+        xray_tx_rollback || return 1
+        return 1
+    fi
+    if ! restart_xray_service; then
+        xray_tx_rollback || return 1
+        printf '%s\n' '[错误] 删除失败：配置已还原，Xray 未能正常重启。' >&2
+        return 1
+    fi
+    xray_tx_commit || return 1
+    if close_fw_port "$port" tcp; then
+        remove_fw_record "$port" tcp || return 1
+    else
+        printf '%s\n' '节点已删除，但防火墙规则及记录保留，请手动核查。' >&2
+        return 1
+    fi
+    printf '[完成] 配置 %s 已删除！\n' "$tag"
+}
+
+cli_add_xray() {
+    ensure_deps curl wget jq tar gzip openssl ss sha256sum base64 flock unzip || return 1
+    mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || return 1
+    if ! xray_ok; then cli_update_xray || return 1; fi
+    init_xray_config || return 1
+    fetch_script "$ONEBOX_SELF" || return 1
+    add_xray_node
 }
 
 install_packages() {
@@ -5701,7 +5935,7 @@ onebox -n 使用上述默认安装。
   bbr              启用 BBR+FQ；内核或外部配置不允许时返回失败
   uninstall        卸载，需要 --yes；默认恢复本脚本管理的 BBR
 add 选项:
-  --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks
+  --protocol reality|xhttp-reality|hysteria2|tuic|anytls|argo|shadowsocks
   --tag NAME --port 1..65535 --uuid UUID --password VALUE
   --password-file PATH（或环境变量 SB_PASSWORD）
   --sni DOMAIN                 指定 Reality 伪装域名或自签证书 SNI
@@ -5718,6 +5952,12 @@ Reality SNI 自动检测选项（仅 add --protocol reality）:
   --sni-timeout 1..15          每次请求超时秒数，默认 5
                                具体地区先测本地机构，再测该地区全球通用站
                                短证书链优先、同组按耗时排名；--sni 跳过检测
+xhttp-reality（Xray 内核：VLESS + XHTTP + Reality + vision，自动安装 Xray）:
+  --xhttp-mode auto|packet-up|stream-up|stream-one   默认 auto
+  --xhttp-path /PATH           默认随机；--padding N|MIN-MAX|off  默认 100-1000
+  --enc none|native|xorpub|random   VLESS Encryption，默认 native；none 关闭
+  --enc-auth x25519|mlkem768   enc 认证方式，默认 x25519（mlkem768 链接很长）
+  SNI 选项同 reality；list/links/delete 同时覆盖 sing-box 与 Xray 节点
 其他 add 选项:
   --cert self|real             默认 self
   --method METHOD              SS 默认 aes-128-gcm
@@ -5754,6 +5994,7 @@ parse_cli() {
     CLI_FIREWALL=y CLI_EDGE="" CLI_STRATEGY="" CLI_RESTORE_BBR=1
     CLI_LINES=80 CLI_LOG_SOURCE=service
     CLI_HOP_PORTS="" CLI_HOP_INTERVAL=30 CLI_LINK_FORMAT=uri CLI_CORE=sing-box
+    CLI_XHTTP_PATH="" CLI_XHTTP_MODE=auto CLI_PADDING=100-1000 CLI_ENC_MODE=native CLI_ENC_AUTH=x25519
     local option value
     local -a used_options=()
     while [ "$#" -gt 0 ]; do
@@ -5764,7 +6005,7 @@ parse_cli() {
             -y|--yes) ASSUME_YES=1 ;;
             --http01-ready) CLI_HTTP01_READY=1; used_options+=("$option") ;;
             --keep-bbr) CLI_RESTORE_BBR=0; used_options+=("$option") ;;
-            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core)
+            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core|--xhttp-path|--xhttp-mode|--padding|--enc|--enc-auth)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "选项 $option 缺少值。" 2
                 value="$1"; shift
                 [ -n "$value" ] || die "选项 $option 不能为空。" 2
@@ -5799,6 +6040,11 @@ parse_cli() {
                     --hop-interval) CLI_HOP_INTERVAL="$value" ;;
                     --format) CLI_LINK_FORMAT="$value" ;;
                     --core) CLI_CORE="$value" ;;
+                    --xhttp-path) CLI_XHTTP_PATH="$value" ;;
+                    --xhttp-mode) CLI_XHTTP_MODE="$value" ;;
+                    --padding) CLI_PADDING="$value" ;;
+                    --enc) CLI_ENC_MODE="$value" ;;
+                    --enc-auth) CLI_ENC_AUTH="$value" ;;
                     --firewall) case "$value" in auto) CLI_FIREWALL=y ;; skip) CLI_FIREWALL=n ;; *) die '--firewall 只能是 auto 或 skip。' 2 ;; esac ;;
                 esac ;;
             -*) die "未知选项：$option" 2 ;;
@@ -5829,7 +6075,7 @@ parse_cli() {
         case "$CLI_COMMAND:$option" in
             add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|uninstall:--keep-bbr) ;;
             logs:--lines|logs:--source|logs:--tag) ;;
-            update:--core|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
+            update:--core|add:--xhttp-path|add:--xhttp-mode|add:--padding|add:--enc|add:--enc-auth|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
             add:--sni-region|add:--sni-category|add:--sni-hosts|add:--sni-jobs|add:--sni-samples|add:--sni-timeout) ;;
             *) die "命令 $CLI_COMMAND 不接受选项 $option。" 2 ;;
         esac
@@ -5842,6 +6088,14 @@ parse_cli() {
     [[ "$CLI_HOP_INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$CLI_HOP_INTERVAL" -ge 5 ] && [ "$CLI_HOP_INTERVAL" -le 3600 ] || die '--hop-interval 必须为 5–3600 秒。' 2
     case "$CLI_LINK_FORMAT" in uri|mihomo|sing-box) ;; *) die '--format 只能为 uri、mihomo 或 sing-box。' 2 ;; esac
     case "$CLI_CORE" in sing-box|xray) ;; *) die '--core 只能为 sing-box 或 xray。' 2 ;; esac
+    case "$CLI_XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) die '--xhttp-mode 只能为 auto、packet-up、stream-up 或 stream-one。' 2 ;; esac
+    case "$CLI_ENC_MODE" in none|native|xorpub|random) ;; *) die '--enc 只能为 none、native、xorpub 或 random。' 2 ;; esac
+    case "$CLI_ENC_AUTH" in x25519|mlkem768) ;; *) die '--enc-auth 只能为 x25519 或 mlkem768。' 2 ;; esac
+    [ -z "$CLI_XHTTP_PATH" ] || [[ "$CLI_XHTTP_PATH" =~ ^/[A-Za-z0-9._~/-]{0,126}$ ]] || die '--xhttp-path 必须以 / 开头，且只含字母、数字、. _ ~ / -。' 2
+    if [ "$CLI_PADDING" != off ]; then
+        [[ "$CLI_PADDING" =~ ^([0-9]{1,5})(-([0-9]{1,5}))?$ ]] || die '--padding 必须为 N、MIN-MAX 或 off。' 2
+        [ -z "${BASH_REMATCH[3]}" ] || [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[3]}" ] || die '--padding 的最小值不能大于最大值。' 2
+    fi
     if [ "$CLI_LINK_FORMAT" != uri ]; then [ -n "$CLI_TAG" ] || die '配置片段导出需要 --tag。' 2; fi
     if [ -n "$CLI_HOP_PORTS" ] && [ "$CLI_HOP_PORTS" != off ]; then
         valid_hopping_range "$CLI_HOP_PORTS" || die '--hop-ports 必须为 START-END（1–65535，起点小于终点）。' 2
@@ -5884,6 +6138,7 @@ parse_cli() {
     if [ "$CLI_COMMAND" = add ]; then
         case "$CLI_PROTOCOL" in
             reality|vless-reality) CLI_PROTOCOL_INDEX=1 ;;
+            xhttp-reality|vless-xhttp) CLI_PROTOCOL_INDEX=7 ;;
             hysteria2|hy2) CLI_PROTOCOL_INDEX=2 ;;
             tuic) CLI_PROTOCOL_INDEX=3 ;;
             anytls) CLI_PROTOCOL_INDEX=4 ;;
@@ -5891,13 +6146,15 @@ parse_cli() {
                 [ -n "$CLI_DOMAIN" ] || die 'Argo 需要 --domain。' 2
                 valid_tunnel_token_format "$CLI_TUNNEL_TOKEN" || die 'Argo 需要完整 Tunnel Token（--tunnel-token-file 或 SB_TUNNEL_TOKEN）；不能使用隧道 ID、API Token 或 VLESS UUID。' 2 ;;
             shadowsocks|ss) CLI_PROTOCOL_INDEX=6 ;;
-            *) die 'add 需要 --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks。' 2 ;;
+            *) die 'add 需要 --protocol reality|xhttp-reality|hysteria2|tuic|anytls|argo|shadowsocks。' 2 ;;
         esac
         for option in "${used_options[@]}"; do
-            case "$option" in --sni-*) [ "$CLI_PROTOCOL_INDEX" = 1 ] || die "$option 仅适用于 Reality。" 2 ;; esac
+            case "$option" in --sni-*) [[ "$CLI_PROTOCOL_INDEX" =~ ^[17]$ ]] || die "$option 仅适用于 Reality。" 2 ;; esac
+            case "$option" in --xhttp-*|--padding|--enc|--enc-auth) [ "$CLI_PROTOCOL_INDEX" = 7 ] || die "$option 仅适用于 xhttp-reality。" 2 ;; esac
+            case "$option" in --enc-auth) [ "$CLI_ENC_MODE" != none ] || die '--enc-auth 不能与 --enc none 同用。' 2 ;; esac
             case "$option" in --hop-*) [ "$CLI_PROTOCOL_INDEX" = 2 ] || die "$option 仅适用于 Hysteria2。" 2 ;; esac
         done
-        if [ "$CLI_PROTOCOL_INDEX" = 1 ] && [ -n "$CLI_SNI" ]; then
+        if [[ "$CLI_PROTOCOL_INDEX" =~ ^[17]$ ]] && [ -n "$CLI_SNI" ]; then
             reality_sni_allowed_host "$CLI_SNI" || die 'Reality SNI 已排除 Apple 旗下域名，请使用其他域名。' 2
         fi
         if [ "$CLI_PROTOCOL_INDEX" = 6 ] && [ -n "$CLI_PASSWORD" ]; then
@@ -7251,6 +7508,7 @@ cli_dispatch() {
         add)
             printf '%s\n' '免责声明：仅供学习与技术研究，请遵守适用法律法规，在获得授权的环境中使用；使用风险由使用者承担。'
             if [ "$CLI_PROTOCOL_INDEX" = 5 ] && [ -z "$CF_ARCH" ]; then echo '[错误] 此架构暂不支持 cloudflared。' >&2; return 3; fi
+            if [ "$CLI_PROTOCOL_INDEX" = 7 ]; then cli_add_xray; return $?; fi
             init_base || return 1
             fetch_script "$ONEBOX_SELF" || return 1
             add_config ;;
@@ -7266,13 +7524,31 @@ cli_dispatch() {
             if [ "$CLI_CERT" = self ]; then generate_self_cert; else apply_real_cert; fi ;;
         *)
             if [ "$CLI_COMMAND" = update ] && [ "$CLI_CORE" = xray ]; then cli_update_xray; return $?; fi
+            case "$CLI_COMMAND" in
+                list|links|delete)
+                    if [ -n "$CLI_TAG" ] && xray_has_tag "$CLI_TAG"; then
+                        case "$CLI_COMMAND" in
+                            list) xray_list "$CLI_TAG"; return $? ;;
+                            links) cli_links_xray "$CLI_TAG"; return $? ;;
+                            delete) ensure_deps jq || return 1; del_xray_node "$CLI_TAG"; return $? ;;
+                        esac
+                    fi
+                    if [ ! -f "$CONFIG_FILE" ] && [ -z "$CLI_TAG" ] && [ -f "$XRAY_CONFIG_FILE" ]; then
+                        ensure_deps jq || return 1
+                        case "$CLI_COMMAND" in
+                            list) xray_list; return $? ;;
+                            links) cli_links_xray ""; return $? ;;
+                        esac
+                    fi ;;
+            esac
             require_config || return 1
             case "$CLI_COMMAND" in
                 list)
                     if [ -n "$CLI_TAG" ]; then
                         jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null || return 1
                     fi
-                    jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | [.tag,.type,(.listen_port|tostring)] | @tsv' "$CONFIG_FILE" ;;
+                    jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | [.tag,.type,(.listen_port|tostring)] | @tsv' "$CONFIG_FILE" || return 1
+                    [ -n "$CLI_TAG" ] || xray_list ;;
                 links)
                     if [ -n "$CLI_TAG" ]; then
                         jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null || return 1
@@ -7291,6 +7567,7 @@ cli_dispatch() {
                             else build_hy2_client_config "$tag" "$ip" "$CLI_LINK_FORMAT" || rc=1; fi
                         done <<< "$tags"
                     fi
+                    [ -n "$CLI_TAG" ] || cli_links_xray "" || rc=1
                     return "$rc" ;;
                 delete) del_config ;;
                 hopping) ensure_deps ss || return 1; hopping_configure "$CLI_TAG" "$CLI_HOP_PORTS" "$CLI_HOP_INTERVAL" ;;
