@@ -2,6 +2,12 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.13] - 2026-12-07
+
+- Add an optional Xray-core runtime (`onebox-xray`, own binary, `xray.json` and service) next to sing-box: `onebox update --core xray` and `onebox add --protocol xhttp-reality` create VLESS + XHTTP + Reality + vision nodes with VLESS Encryption (default `native`) and XHTTP padding. `list`, `links`, `delete`, `status` and `uninstall` cover both runtimes.
+- KNS adapter 1.9.0: new `xray` runtime and `vless-xhttp` protocol with `xhttpPath`, `xhttpMode`, `paddingBytes`, `encryption` and `encryptionAuth` options. Install, reconfigure, enable, disable, status, uninstall and update-kernel dispatch per runtime; Xray nodes are not importable or claimable yet.
+- Self-update and bootstrap now fetch from `chrimast/onebox`.
+
 ## [1.0.12] - 2026-11-20
 
 - Add Hysteria2 UDP port hopping for new and existing standalone nodes through the menu and `onebox hopping` command (Issue #2).

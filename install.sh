@@ -25,7 +25,7 @@ if [ "$bootstrap_needs_bash" = 1 ]; then
         done
         bootstrap_temp=1
         trap 'rm -f "$bootstrap_script"' 0
-        bootstrap_url='https://raw.githubusercontent.com/liuarui/onebox/main/install.sh'
+        bootstrap_url='https://raw.githubusercontent.com/chrimast/onebox/main/install.sh'
         bootstrap_wget() {
             set -- -T 15 -q -O "$bootstrap_script" "$bootstrap_url"
             # BusyBox wget has no retry option and does not use GNU's retry loop.
@@ -641,7 +641,7 @@ copy_or_fetch_script() {
     if [ -n "$installer" ] && [[ "$installer" != /dev/* ]] && [ -f "$installer" ]; then
         cp -- "$installer" "$target"
     else
-        fetch_url "https://raw.githubusercontent.com/liuarui/onebox/main/install.sh" "$target"
+        fetch_url "https://raw.githubusercontent.com/chrimast/onebox/main/install.sh" "$target"
     fi
 }
 valid_script_file() {
@@ -6707,8 +6707,8 @@ kns_status() {
     service=$(managed_service_state "$KNS_SERVICE" 2>/dev/null || printf 'unknown')
     if [ "$installed" = true ] && [ "$enabled" = true ] && [ "$service" = active ] && command -v ss >/dev/null 2>&1 && ss -H -lntup "( sport = :$port )" 2>/dev/null | grep -q .; then health=L1; fi
     preview=$(kns_status_preview "$KNS_INSTANCE_ID" "$tag" "$port" "$(jq -er '.listen.transport | strings' "$file")" "$config_present") || preview='{"complete":false,"serviceImpact":"unknown","resources":[]}'
-    jq -c --arg version "$KNS_ADAPTER_VERSION" --arg service "$service" --arg health "$health" --argjson enabled "$enabled" --argjson installed "$installed" --argjson preview "$preview" \
-        '{schema:1,adapterVersion:$version,operation:"status",instance:{id,machineUuid,protocol,tag,listen,installed:$installed,enabled:$enabled,installState:(if $installed then (if $enabled then "installed" else "disabled" end) else "orphaned" end),serviceState:$service,healthLevel:$health,updatedAt,resources:$preview.resources,uninstallPreview:{complete:$preview.complete,serviceImpact:$preview.serviceImpact}} ,runtime:{engine:"sing-box",id:.runtimeId}}' "$file"
+    jq -c --arg version "$KNS_ADAPTER_VERSION" --arg engine "$KNS_ENGINE" --arg service "$service" --arg health "$health" --argjson enabled "$enabled" --argjson installed "$installed" --argjson preview "$preview" \
+        '{schema:1,adapterVersion:$version,operation:"status",instance:{id,machineUuid,protocol,tag,listen,installed:$installed,enabled:$enabled,installState:(if $installed then (if $enabled then "installed" else "disabled" end) else "orphaned" end),serviceState:$service,healthLevel:$health,updatedAt,resources:$preview.resources,uninstallPreview:{complete:$preview.complete,serviceImpact:$preview.serviceImpact}} ,runtime:{engine:$engine,id:.runtimeId}}' "$file"
 }
 
 kns_current_kernel_version() {
