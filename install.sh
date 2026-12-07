@@ -110,11 +110,12 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.12"
-KNS_ADAPTER_VERSION="1.8.0"
+ONEBOX_SCRIPT_VERSION="1.0.13"
+KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
 XRAY_SERVICE="onebox-xray"
+KNS_ENGINE="sing-box" KNS_CFG="$CONFIG_FILE" KNS_SERVICE="onebox" KNS_RUNTIME_DEFAULT="onebox-main"
 DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
 
@@ -1668,6 +1669,27 @@ restart_xray_service() {
     wait_xray_ready
 }
 
+xray_gen_reality_keys() {
+    local keys
+    keys=$("$XRAY_BIN" x25519 2>/dev/null) || return 1
+    XRAY_PK=$(printf '%s\n' "$keys" | awk -F': *' 'tolower($1) ~ /^private ?key$/ {print $2; exit}')
+    XRAY_PUB=$(printf '%s\n' "$keys" | awk -F': *' 'tolower($1) ~ /public ?key/ {print $2; exit}')
+    [ -n "$XRAY_PK" ] && [ -n "$XRAY_PUB" ] || { printf '%s\n' '[错误] 无法解析 xray x25519 输出。' >&2; return 1; }
+}
+
+xray_gen_enc() {
+    local mode="$1" auth="$2" out idx=1
+    if [ "$mode" = none ]; then XRAY_DEC=none; XRAY_ENC=none; return 0; fi
+    out=$("$XRAY_BIN" vlessenc 2>/dev/null) || { printf '%s\n' '[错误] 当前 Xray 不支持 vlessenc，请升级内核。' >&2; return 1; }
+    [ "$auth" != mlkem768 ] || idx=2
+    XRAY_DEC=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"decryption": "\([^"]*\)".*$/\1/p' | sed -n "${idx}p")
+    XRAY_ENC=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"encryption": "\([^"]*\)".*$/\1/p' | sed -n "${idx}p")
+    [[ "$XRAY_DEC" == mlkem768x25519plus.native.* && "$XRAY_ENC" == mlkem768x25519plus.native.* ]] ||
+        { printf '%s\n' '[错误] 无法解析 xray vlessenc 输出。' >&2; return 1; }
+    XRAY_DEC="${XRAY_DEC/.native./.${mode}.}"
+    XRAY_ENC="${XRAY_ENC/.native./.${mode}.}"
+}
+
 xray_has_tag() {
     [ -f "$XRAY_CONFIG_FILE" ] && jq -e --arg tag "$1" 'any(.inbounds[]?; .tag == $tag)' "$XRAY_CONFIG_FILE" >/dev/null 2>&1
 }
@@ -1705,6 +1727,11 @@ xray_tx_begin() {
     else
         touch "$d/secrets.absent" || { rm -rf "$d"; return 1; }
     fi
+    if [ -d "$KNS_INSTANCES_DIR" ] && [ ! -L "$KNS_INSTANCES_DIR" ]; then
+        cp -a "$KNS_INSTANCES_DIR" "$d/instances" || { rm -rf "$d"; return 1; }
+    else
+        touch "$d/instances.absent" || { rm -rf "$d"; return 1; }
+    fi
     state=$(managed_service_state "$XRAY_SERVICE" 2>/dev/null) || state=unknown
     printf '%s\n' "$state" > "$d/state" || { rm -rf "$d"; return 1; }
     XRAY_TX_DIR="$d"
@@ -1726,6 +1753,12 @@ xray_tx_rollback() {
     else
         tmp=$(mktemp "${SECRETS_FILE}.restore.XXXXXX") || return 1
         if ! cp -p "$d/secrets" "$tmp" || ! mv -f "$tmp" "$SECRETS_FILE"; then rm -f "$tmp"; return 1; fi
+    fi
+    if [ -d "$d/instances" ]; then
+        rm -rf "$KNS_INSTANCES_DIR.restore" && cp -a "$d/instances" "$KNS_INSTANCES_DIR.restore" &&
+            rm -rf "$KNS_INSTANCES_DIR" && mv "$KNS_INSTANCES_DIR.restore" "$KNS_INSTANCES_DIR" || return 1
+    elif [ -f "$d/instances.absent" ]; then
+        rm -rf "$KNS_INSTANCES_DIR" || return 1
     fi
     IFS= read -r state < "$d/state" || state=unknown
     if [ "$state" = active ]; then restart_xray_service || return 1
@@ -1763,24 +1796,12 @@ add_xray_node() {
     UUID="${CLI_UUID:-}"
     [ -n "$UUID" ] || UUID=$("$XRAY_BIN" uuid 2>/dev/null) || return 1
     resolve_reality_sni SNI || return 1
-    keys=$("$XRAY_BIN" x25519 2>/dev/null) || return 1
-    PK=$(printf '%s\n' "$keys" | awk -F': *' 'tolower($1) ~ /^private ?key$/ {print $2; exit}')
-    PUB=$(printf '%s\n' "$keys" | awk -F': *' 'tolower($1) ~ /public ?key/ {print $2; exit}')
+    xray_gen_reality_keys || return 1
+    PK="$XRAY_PK" PUB="$XRAY_PUB"
     SID=$(openssl rand -hex 4 2>/dev/null) || return 1
-    [ -n "$PK" ] && [ -n "$PUB" ] && [ -n "$SID" ] || { printf '%s\n' '[错误] 无法解析 xray x25519 输出。' >&2; return 1; }
 
-    if [ "$CLI_ENC_MODE" = none ]; then
-        DEC=none; ENC=none
-    else
-        out=$("$XRAY_BIN" vlessenc 2>/dev/null) || { printf '%s\n' '[错误] 当前 Xray 不支持 vlessenc，请升级内核。' >&2; return 1; }
-        idx=1; [ "$CLI_ENC_AUTH" != mlkem768 ] || idx=2
-        DEC=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"decryption": "\([^"]*\)".*$/\1/p' | sed -n "${idx}p")
-        ENC=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"encryption": "\([^"]*\)".*$/\1/p' | sed -n "${idx}p")
-        [[ "$DEC" == mlkem768x25519plus.native.* && "$ENC" == mlkem768x25519plus.native.* ]] ||
-            { printf '%s\n' '[错误] 无法解析 xray vlessenc 输出。' >&2; return 1; }
-        DEC="${DEC/.native./.${CLI_ENC_MODE}.}"
-        ENC="${ENC/.native./.${CLI_ENC_MODE}.}"
-    fi
+    xray_gen_enc "$CLI_ENC_MODE" "$CLI_ENC_AUTH" || return 1
+    DEC="$XRAY_DEC" ENC="$XRAY_ENC"
 
     XPATH="$CLI_XHTTP_PATH"
     [ -n "$XPATH" ] || XPATH="/$(openssl rand -hex 4)" || return 1
@@ -6345,33 +6366,204 @@ cli_logs() {
 kns_emit_error() {
     local code="$1" message="$2"
     jq -cn --arg version "$KNS_ADAPTER_VERSION" --arg job "${KNS_JOB_ID:-}" --arg machine "${KNS_MACHINE_UUID:-}" \
-        --arg runtime "${KNS_RUNTIME_ID:-onebox-main}" --arg id "${KNS_INSTANCE_ID:-}" --arg code "$code" --arg message "$message" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"failed",runtime:{engine:"sing-box",id:$runtime},instances:(if $id == "" then [] else [{id:$id}] end),artifactVersion:$version,error:{code:$code,message:$message}}'
+        --arg runtime "${KNS_RUNTIME_ID:-$KNS_RUNTIME_DEFAULT}" --arg engine "$KNS_ENGINE" --arg id "${KNS_INSTANCE_ID:-}" --arg code "$code" --arg message "$message" \
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"failed",runtime:{engine:$engine,id:$runtime},instances:(if $id == "" then [] else [{id:$id}] end),artifactVersion:$version,error:{code:$code,message:$message}}'
 }
 
 kns_emit_result() {
     local operation="$1" id="$2" changed="$3" installed="$4" state="$5" health="$6"
     jq -cn --arg version "$KNS_ADAPTER_VERSION" --arg job "${KNS_JOB_ID:-}" --arg machine "${KNS_MACHINE_UUID:-}" \
-        --arg runtime "${KNS_RUNTIME_ID:-onebox-main}" --arg operation "$operation" --arg id "$id" \
+        --arg runtime "${KNS_RUNTIME_ID:-$KNS_RUNTIME_DEFAULT}" --arg engine "$KNS_ENGINE" --arg operation "$operation" --arg id "$id" \
         --arg state "$state" --arg health "$health" --argjson changed "$changed" --argjson installed "$installed" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",action:$operation,runtime:{engine:"sing-box",id:$runtime},instances:[{id:$id,installed:$installed,installState:$state,healthLevel:$health,changed:$changed}],artifactVersion:$version}'
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",action:$operation,runtime:{engine:$engine,id:$runtime},instances:[{id:$id,installed:$installed,installState:$state,healthLevel:$health,changed:$changed}],artifactVersion:$version}'
 }
 
 kns_instance_file() { printf '%s/%s.json\n' "$KNS_INSTANCES_DIR" "$1"; }
 
+kns_set_engine() {
+    case "$1" in
+        xray) KNS_ENGINE=xray; KNS_CFG="$XRAY_CONFIG_FILE"; KNS_SERVICE="$XRAY_SERVICE"; KNS_RUNTIME_DEFAULT=onebox-xray ;;
+        *) KNS_ENGINE=sing-box; KNS_CFG="$CONFIG_FILE"; KNS_SERVICE=onebox; KNS_RUNTIME_DEFAULT=onebox-main ;;
+    esac
+}
+
+kns_manifest_engine_ok() {
+    local p
+    p=$(jq -r '.protocol // empty' "$1" 2>/dev/null) || return 1
+    if [ "$KNS_ENGINE" = xray ]; then [ "$p" = vless-xhttp ]; else [ "$p" != vless-xhttp ]; fi
+}
+
+kns_tx_begin() { if [ "$KNS_ENGINE" = xray ]; then xray_tx_begin; else backup_config; fi; }
+kns_tx_active() { if [ "$KNS_ENGINE" = xray ]; then [ -n "${XRAY_TX_DIR:-}" ]; else [ -n "${CONFIG_TX_DIR:-}" ]; fi; }
+kns_restore() {
+    if [ "$KNS_ENGINE" = xray ]; then xray_tx_rollback >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+    else restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; fi
+    return 0
+}
+kns_cfg_apply() { if [ "$KNS_ENGINE" = xray ]; then apply_xray_jq "$@"; else apply_jq_config "$@"; fi; }
+kns_reload() {
+    if [ "$KNS_ENGINE" = xray ]; then restart_xray_service >/dev/null 2>&1
+    else check_kernel_config "$CONFIG_FILE" >/dev/null 2>&1 && restart_service >/dev/null 2>&1; fi
+}
+
+kns_xray_conflict() {
+    local tag="$1" port="$2" addr="$3" c
+    if [ -f "$CONFIG_FILE" ]; then
+        c=$(jq -r --arg tag "$tag" --arg addr "$addr" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type != "hysteria2" and .type != "tuic") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2
+        [ "$c" != true ] || return 0
+    fi
+    check_port_in_xray_config "$port" tcp "$tag"
+}
+
+kns_xray_secrets_save() {
+    local old_port="$1" pub enc
+    pub=$(jq -er '.tls.publicKey' <<< "$KNS_CLIENT") || return 1
+    enc=$(jq -er '.encryption' <<< "$KNS_CLIENT") || return 1
+    load_secrets || return 1
+    save_secret "XRAY_PUB_${KNS_LISTEN_PORT}" "$pub" && save_secret "XRAY_ENC_${KNS_LISTEN_PORT}" "$enc" || return 1
+    if [ -n "$old_port" ] && [ "$old_port" != "$KNS_LISTEN_PORT" ]; then
+        remove_secret "XRAY_PUB_${old_port}" && remove_secret "XRAY_ENC_${old_port}" || return 1
+    fi
+}
+
+kns_engine_remove_state() {
+    [ "$KNS_ENGINE" = xray ] || return 0
+    load_secrets || return 1
+    remove_secret "XRAY_PUB_$1" && remove_secret "XRAY_ENC_$1"
+}
+
+kns_prepare_xray() {
+    local version
+    ensure_deps jq curl openssl ss sha256sum unzip || { kns_emit_error missing_dependency 'Xray 节点需要 jq、curl、openssl、ss、sha256sum 和 unzip。'; return 1; }
+    if ! xray_ok; then
+        version=$(get_latest_xray_version) && [ -n "$version" ] || { kns_emit_error kernel_upgrade_failed '无法取得 Xray 最新稳定版本。'; return 1; }
+        install_xray "$version" >&2 || { kns_emit_error kernel_upgrade_failed 'Xray 内核安装失败。'; return 1; }
+    fi
+    init_xray_config || { kns_emit_error state_write_failed '无法初始化 Xray 配置。'; return 1; }
+}
+
+kns_generate_xray_node() {
+    local uuid private_key public_key short_id path pad mode decryption encryption target prev_dec prev_enc prev_auth tag="$KNS_TAG"
+    KNS_CERT=""; KNS_KEY=""
+    [ -x "$XRAY_BIN" ] || return 1
+    uuid=$(kns_previous_value vless-xhttp '.client.credential.value') || uuid=$("$XRAY_BIN" uuid 2>/dev/null) || return 1
+    private_key=$(kns_previous_value vless-xhttp '.inbound.streamSettings.realitySettings.privateKey' || :)
+    public_key=$(kns_previous_value vless-xhttp '.client.tls.publicKey' || :)
+    short_id=$(kns_previous_value vless-xhttp '.client.tls.shortId' || :)
+    if [ -z "$private_key" ] || [ -z "$public_key" ] || [ -z "$short_id" ]; then
+        xray_gen_reality_keys || return 1
+        private_key="$XRAY_PK" public_key="$XRAY_PUB"
+        short_id=$(openssl rand -hex 4 2>/dev/null) || return 1
+    fi
+    path="$KNS_XHTTP_PATH"
+    [ -n "$path" ] || path=$(kns_previous_value vless-xhttp '.inbound.streamSettings.xhttpSettings.path' || :)
+    [ -n "$path" ] || path="/$(openssl rand -hex 4 2>/dev/null)" || return 1
+    mode="$KNS_XHTTP_MODE"
+    pad="$KNS_PADDING"; [ "$pad" != off ] || pad=""
+    if [ "$KNS_ENC_MODE" = none ]; then
+        decryption=none encryption=none
+    else
+        prev_dec=$(kns_previous_value vless-xhttp '.inbound.settings.decryption' || :)
+        prev_enc=$(kns_previous_value vless-xhttp '.client.encryption' || :)
+        prev_auth=x25519; [ "${#prev_enc}" -le 500 ] || prev_auth=mlkem768
+        if [[ "$prev_dec" == mlkem768x25519plus.${KNS_ENC_MODE}.* && "$prev_enc" == mlkem768x25519plus.${KNS_ENC_MODE}.* ]] && [ "$prev_auth" = "$KNS_ENC_AUTH" ]; then
+            decryption="$prev_dec" encryption="$prev_enc"
+        else
+            xray_gen_enc "$KNS_ENC_MODE" "$KNS_ENC_AUTH" || return 1
+            decryption="$XRAY_DEC" encryption="$XRAY_ENC"
+        fi
+    fi
+    target="${KNS_HANDSHAKE_SERVER:-$KNS_SNI}:${KNS_HANDSHAKE_PORT}"
+    KNS_INBOUND=$(jq -cn --arg tag "$tag" --arg addr "$KNS_LISTEN_ADDR" --argjson p "$KNS_LISTEN_PORT" --arg uuid "$uuid" --arg flow "$KNS_FLOW" \
+        --arg dec "$decryption" --arg sni "$KNS_SNI" --arg target "$target" --arg pk "$private_key" --arg sid "$short_id" --arg path "$path" --arg mode "$mode" --arg pad "$pad" '
+        {tag:$tag,listen:$addr,port:$p,protocol:"vless",
+         settings:{clients:[{id:$uuid} + (if $flow != "" then {flow:$flow} else {} end)],decryption:$dec},
+         streamSettings:{network:"xhttp",security:"reality",
+           realitySettings:{target:$target,serverNames:[$sni],privateKey:$pk,shortIds:[$sid]},
+           xhttpSettings:({path:$path,mode:$mode} + (if $pad != "" then {xPaddingBytes:$pad} else {} end))}}') || return 1
+    KNS_CLIENT=$(jq -cn --arg id "$KNS_INSTANCE_ID" --argjson p "$KNS_LISTEN_PORT" --arg uuid "$uuid" --arg flow "$KNS_FLOW" --arg sni "$KNS_SNI" --arg pub "$public_key" --arg sid "$short_id" \
+        --arg path "$path" --arg mode "$mode" --arg pad "$pad" --arg enc "$encryption" '
+        {id:$id,protocol:"vless-xhttp",listen:{port:$p,transport:"tcp"},
+         tls:{security:"reality",sni:$sni,publicKey:$pub,shortId:$sid},
+         credential:({type:"uuid",value:$uuid} + (if $flow != "" then {flow:$flow} else {} end)),
+         transport:({type:"xhttp",path:$path,mode:$mode} + (if $pad != "" then {xPaddingBytes:$pad} else {} end)),
+         encryption:$enc,
+         resources:[{type:"configFragment",id:$id,owned:true,shared:false}]}') || return 1
+    KNS_CLIENT_PROTOCOL=vless-xhttp
+}
+
+kns_discover_xray() {
+    local registered='[]' file
+    local -a manifests=()
+    if [ -d "$KNS_INSTANCES_DIR" ] && [ ! -L "$KNS_INSTANCES_DIR" ]; then
+        for file in "$KNS_INSTANCES_DIR"/*.json; do
+            [ -f "$file" ] && [ ! -L "$file" ] || continue
+            manifests+=("$file")
+        done
+    fi
+    if [ "${#manifests[@]}" -gt 0 ]; then registered=$(jq -s '[.[] | .tag? | strings] | unique' "${manifests[@]}") || return 1; fi
+    jq -c --argjson registered "$registered" '
+      [.inbounds[]? | select((.tag? | type) == "string" and .tag != "") | . as $i | ($i.streamSettings // {}) as $s |
+       (($registered | index($i.tag)) != null) as $managed |
+       (if $i.protocol == "vless" and $s.network == "xhttp" and $s.security == "reality" then "vless-xhttp" else ($i.protocol // "unknown") end) as $proto |
+       {tag:$i.tag,protocol:$proto,listen:{port:(if ($i.port | type) == "number" then $i.port else 0 end),address:($i.listen // "::"),transport:"tcp"},
+        managed:$managed,importable:false,options:{security:($s.security // ""),sni:($s.realitySettings.serverNames[0] // "")},
+        reason:(if $managed then "already_managed" else "unsupported_runtime" end)}]' "$XRAY_CONFIG_FILE"
+}
+
+kns_discover() {
+    local base xray='[]'
+    base=$(kns_discover_singbox) || return 1
+    if [ -f "$XRAY_CONFIG_FILE" ]; then xray=$(kns_discover_xray) || return 1; fi
+    jq -c --argjson xray "$xray" '. + {runtimes:[{runtime:.runtime,instances:.instances},{runtime:{engine:"xray",id:"onebox-xray"},instances:$xray}]}' <<< "$base"
+}
+
+kns_runtime_status() {
+    local base installed=false version='' state
+    base=$(kns_runtime_status_singbox) || return 1
+    if xray_ok; then installed=true; version=$(xray_current_version); fi
+    state=$(managed_service_state "$XRAY_SERVICE" 2>/dev/null) || state=unknown
+    case "$state" in active) ;; inactive|stopped|not-installed) state=inactive ;; *) state=unknown ;; esac
+    jq -c --argjson installed "$installed" --arg version "$version" --arg state "$state" \
+        '. + {runtimes:[.runtime,{engine:"xray",id:"onebox-xray",installed:$installed,xrayVersion:$version,serviceState:$state,oneboxScriptVersion:.runtime.oneboxScriptVersion,oneboxScriptSha256:.runtime.oneboxScriptSha256}]}' <<< "$base"
+}
+
+kns_update_xray_kernel() {
+    local requested version previous service_before service_after current
+    requested=$(jq -r '.upgrade.version' "$KNS_REQUEST_FILE") || return 1
+    [ "$requested" = latest ] || { kns_emit_error invalid_request 'KNS 只接受经过确认的稳定版 latest 目标。'; return 1; }
+    previous=$(xray_current_version) && [ -n "$previous" ] || { kns_emit_error kernel_version_unavailable '无法读取当前 Xray 内核版本；请先安装 Xray 节点。'; return 1; }
+    service_before=$(managed_service_state "$XRAY_SERVICE" 2>/dev/null) || { kns_emit_error service_state_unavailable '无法核实 Xray 服务状态。'; return 1; }
+    case "$service_before" in active) ;; inactive|stopped|not-installed) service_before=inactive ;; *) kns_emit_error service_state_unavailable 'Xray 服务状态不明确，拒绝升级。'; return 1 ;; esac
+    version=$(get_latest_xray_version) || version=''
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { kns_emit_error latest_version_unavailable '无法取得有效的 Xray 稳定版版本号。'; return 1; }
+    if [ "$version" != "$previous" ]; then
+        install_xray "$version" >&2 || { kns_emit_error kernel_upgrade_failed 'Xray 升级失败；已尝试恢复旧内核，请核查机器状态。'; return 1; }
+    fi
+    current=$(xray_current_version) || current=''
+    service_after=$(managed_service_state "$XRAY_SERVICE" 2>/dev/null) || service_after=unknown
+    case "$service_after" in active) ;; inactive|stopped|not-installed) service_after=inactive ;; *) service_after=unknown ;; esac
+    [ "$current" = "$version" ] || { kns_emit_error kernel_version_mismatch '升级后 Xray 版本与目标不一致。'; return 1; }
+    [ "$service_after" = "$service_before" ] || { kns_emit_error kernel_service_state_changed '内核安装后的 Xray 服务状态与升级前不一致；请先核查机器状态。'; return 1; }
+    KNS_OPERATION_RESULT=$(jq -cn --arg requested "$requested" --arg previous "$previous" --arg current "$current" --arg service "$service_after" \
+        '{type:"kernel_update",requestedVersion:$requested,previousVersion:$previous,xrayVersion:$current,serviceState:$service}') || return 1
+    kns_callback || { kns_emit_error callback_failed '内核已更新，但结果未能回报 KNS；请通过只读版本核查确认。'; return 1; }
+    printf 'KNS_OPERATION_RESULT=%s\n' "$KNS_OPERATION_RESULT"
+}
+
 kns_schema() {
     cat <<EOF
-{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable sing-box release; instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
+{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"runtimes":[{"engine":"sing-box","id":"onebox-main"},{"engine":"xray","id":"onebox-xray"}],"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]},"vless-xhttp":{"transports":["tcp"],"security":"reality","runtime":"onebox-xray"}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native","xhttpPath":"optional vless-xhttp path, default random","xhttpMode":"optional vless-xhttp mode auto, packet-up, stream-up or stream-one; default auto","paddingBytes":"optional vless-xhttp xPaddingBytes N, MIN-MAX or off; default 100-1000","encryption":"optional vless-xhttp VLESS Encryption none, native, xorpub or random; default native","encryptionAuth":"optional vless-xhttp encryption authentication x25519 or mlkem768; default x25519"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable release of the runtime kernel (sing-box or xray); instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
 EOF
 }
 
 kns_list() {
     local file
-    [ -d "$KNS_INSTANCES_DIR" ] || { printf '{"schema":1,"runtime":{"engine":"sing-box","id":"onebox-main"},"instances":[]}\n'; return 0; }
+    [ -d "$KNS_INSTANCES_DIR" ] || { printf '{"schema":1,"runtime":{"engine":"sing-box","id":"onebox-main"},"runtimes":[{"engine":"sing-box","id":"onebox-main"},{"engine":"xray","id":"onebox-xray"}],"instances":[]}\n'; return 0; }
     for file in "$KNS_INSTANCES_DIR"/*.json; do
         [ -f "$file" ] && [ ! -L "$file" ] || continue
         jq -c 'del(.client,.requestHash)' "$file" || return 1
-    done | jq -s --arg version "$KNS_ADAPTER_VERSION" '[.[] | . as $x | {id:$x.id,machineUuid:$x.machineUuid,runtimeId:$x.runtimeId,protocol:$x.protocol,tag:$x.tag,listen:$x.listen,updatedAt:$x.updatedAt}] | {schema:1,adapterVersion:$version,runtime:{engine:"sing-box",id:"onebox-main"},instances:.}'
+    done | jq -s --arg version "$KNS_ADAPTER_VERSION" '[.[] | . as $x | {id:$x.id,machineUuid:$x.machineUuid,runtimeId:$x.runtimeId,protocol:$x.protocol,tag:$x.tag,listen:$x.listen,updatedAt:$x.updatedAt}] | {schema:1,adapterVersion:$version,runtime:{engine:"sing-box",id:"onebox-main"},runtimes:[{engine:"sing-box",id:"onebox-main"},{engine:"xray",id:"onebox-xray"}],instances:.}'
 }
 
 onebox_certificate_domain() {
@@ -6379,7 +6571,7 @@ onebox_certificate_domain() {
     certificate_common_name "$1" && KNS_CERT_COMMON_NAME="$CERT_COMMON_NAME"
 }
 
-kns_discover() {
+kns_discover_singbox() {
     local file registered='[]' real_domain self_domain='' public_key_ports='' port pub_var pub separator=''
     local -a manifests=() reality_ports=()
     require_config readonly || return 1
@@ -6449,14 +6641,20 @@ kns_discover() {
 }
 
 kns_config_transport_references() {
-    local port="$1" network="$2"
-    [ -r "$CONFIG_FILE" ] || return 2
-    jq -er --argjson port "$port" --arg network "$network" '
-      [.inbounds[]? | select(.listen_port == $port) | select(
-        if $network == "tcp" then (.type != "hysteria2" and .type != "tuic")
-        elif $network == "udp" then (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks" or (.type != "vless" and .type != "trojan" and .type != "vmess" and .type != "anytls"))
-        else true end
-      )] | length' "$CONFIG_FILE"
+    local port="$1" network="$2" count=0 extra=0
+    if [ -e "$CONFIG_FILE" ] || [ ! -e "$XRAY_CONFIG_FILE" ]; then
+        [ -r "$CONFIG_FILE" ] || return 2
+        count=$(jq -er --argjson port "$port" --arg network "$network" '
+          [.inbounds[]? | select(.listen_port == $port) | select(
+            if $network == "tcp" then (.type != "hysteria2" and .type != "tuic")
+            elif $network == "udp" then (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks" or (.type != "vless" and .type != "trojan" and .type != "vmess" and .type != "anytls"))
+            else true end
+          )] | length' "$CONFIG_FILE") || return 2
+    fi
+    if [ "$network" != udp ] && [ -f "$XRAY_CONFIG_FILE" ]; then
+        extra=$(jq -er --argjson port "$port" '[.inbounds[]? | select(.port == $port)] | length' "$XRAY_CONFIG_FILE") || return 2
+    fi
+    printf '%s\n' "$((count + extra))"
 }
 
 kns_close_unused_firewall() {
@@ -6474,21 +6672,21 @@ kns_close_unused_firewall() {
 kns_status_preview() {
     local id="$1" tag="$2" port="$3" network="$4" config_present="$5"
     local complete=false tcp_refs=0 udp_refs=0 total_refs=0 certificate_present=false
-    if [ -r "$CONFIG_FILE" ] && jq -e 'type == "object" and (.inbounds | type == "array")' "$CONFIG_FILE" >/dev/null 2>&1; then
+    if [ -r "$KNS_CFG" ] && jq -e 'type == "object" and (.inbounds | type == "array")' "$KNS_CFG" >/dev/null 2>&1; then
         complete=true
-        total_refs=$(jq -r '.inbounds | length' "$CONFIG_FILE") || return 1
+        total_refs=$(jq -r '.inbounds | length' "$KNS_CFG") || return 1
         tcp_refs=$(kns_config_transport_references "$port" tcp) || return 1
         udp_refs=$(kns_config_transport_references "$port" udp) || return 1
     fi
     if [ -e "$KNS_CERTS_DIR/${id}.cer" ] || [ -e "$KNS_CERTS_DIR/${id}.key" ]; then certificate_present=true; fi
-    jq -cn --arg id "$id" --arg tag "$tag" --arg port "$port" --arg network "$network" \
+    jq -cn --arg id "$id" --arg tag "$tag" --arg port "$port" --arg network "$network" --arg service "$KNS_SERVICE" \
         --argjson complete "$complete" --argjson configPresent "$config_present" --argjson tcpRefs "$tcp_refs" \
         --argjson udpRefs "$udp_refs" --argjson totalRefs "$total_refs" --argjson certificatePresent "$certificate_present" '
       {complete:$complete,serviceImpact:"reload",resources:(
         [{type:"instanceRecord",id:$id,owned:true,shared:false,present:true,referenceCount:1,action:"remove"},
          {type:"configFragment",id:$tag,owned:true,shared:false,present:$configPresent,referenceCount:(if $configPresent then 1 else 0 end),action:(if $configPresent then "remove" else "already_absent" end)},
          {type:"certificateFiles",id:$id,owned:true,shared:false,present:$certificatePresent,referenceCount:(if $certificatePresent then 1 else 0 end),action:(if $certificatePresent then "remove" else "already_absent" end)},
-         {type:"runtimeService",id:"onebox",owned:false,shared:true,present:true,referenceCount:$totalRefs,action:"reload"},
+         {type:"runtimeService",id:$service,owned:false,shared:true,present:true,referenceCount:$totalRefs,action:"reload"},
          (if $network == "udp" or $network == "tcp+udp" then {type:"firewallRule",id:($port+"/udp"),owned:true,shared:($udpRefs>1),present:($udpRefs>0),referenceCount:$udpRefs,action:(if $udpRefs>1 then "preserve" elif $udpRefs==1 then "close" else "already_absent" end)} else null end),
          (if $network == "tcp" or $network == "tcp+udp" then {type:"firewallRule",id:($port+"/tcp"),owned:true,shared:($tcpRefs>1),present:($tcpRefs>0),referenceCount:$tcpRefs,action:(if $tcpRefs>1 then "preserve" elif $tcpRefs==1 then "close" else "already_absent" end)} else null end)] | map(select(. != null))
       )}'
@@ -6497,15 +6695,16 @@ kns_status_preview() {
 kns_status() {
     local file="$KNS_INSTANCE_FILE" tag port service health=L0 installed=false enabled=false config_present=false manifest_enabled=false preview
     [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_result status "$KNS_INSTANCE_ID" false false not_installed unknown; return 0; }
+    jq -e '.protocol == "vless-xhttp"' "$file" >/dev/null 2>&1 && kns_set_engine xray
     tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     port=$(jq -er '.listen.port | numbers' "$file") || { kns_emit_error invalid_state '实例监听端口无效。'; return 1; }
     manifest_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "true" end' "$file") || return 1
-    if [ -r "$CONFIG_FILE" ] && jq -e --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then config_present=true; fi
+    if [ -r "$KNS_CFG" ] && jq -e --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$KNS_CFG" >/dev/null 2>&1; then config_present=true; fi
     if [ "$config_present" = true ]; then enabled=true; installed=true
     elif [ "$manifest_enabled" = false ]; then enabled=false; installed=true
     else enabled=false; installed=false
     fi
-    service=$(managed_service_state onebox 2>/dev/null || printf 'unknown')
+    service=$(managed_service_state "$KNS_SERVICE" 2>/dev/null || printf 'unknown')
     if [ "$installed" = true ] && [ "$enabled" = true ] && [ "$service" = active ] && command -v ss >/dev/null 2>&1 && ss -H -lntup "( sport = :$port )" 2>/dev/null | grep -q .; then health=L1; fi
     preview=$(kns_status_preview "$KNS_INSTANCE_ID" "$tag" "$port" "$(jq -er '.listen.transport | strings' "$file")" "$config_present") || preview='{"complete":false,"serviceImpact":"unknown","resources":[]}'
     jq -c --arg version "$KNS_ADAPTER_VERSION" --arg service "$service" --arg health "$health" --argjson enabled "$enabled" --argjson installed "$installed" --argjson preview "$preview" \
@@ -6521,7 +6720,7 @@ kns_current_kernel_version() {
     printf '%s\n' "$version"
 }
 
-kns_runtime_status() {
+kns_runtime_status_singbox() {
     local installed_script=/usr/local/bin/onebox script_version=unversioned script_sha256='' kernel_version=unknown service_state=unknown
     require_config readonly || { kns_emit_error onebox_not_installed 'OneBox 配置不存在或不可读。'; return 1; }
     if [ -f "$installed_script" ] && [ ! -L "$installed_script" ]; then
@@ -6623,7 +6822,7 @@ kns_request_validate() {
       (.jobId | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) and
       (.machineUuid | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) and
       (.idempotencyKey | type == "string" and test("^[A-Za-z0-9._:-]{1,256}$")) and
-      (.runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and .engine == "sing-box" and (.id | type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))) and
+      (.runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and (.engine == "sing-box" or .engine == "xray") and (.id | type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))) and
       (if $action == "update-script" then
          .instance == null and (.upgrade | type == "object" and ((keys - ["scriptSha256"]) | length == 0) and (.scriptSha256 | type == "string" and test("^[0-9a-f]{64}$")))
        elif $action == "update-kernel" then
@@ -6637,7 +6836,7 @@ kns_request_validate() {
          ((.instance.listenAddress // "::") | type == "string" and length > 0 and length <= 45) and
          (.instance.transport as $transport | (["tcp","udp","tcp+udp"] | index($transport)) != null) and
          (if ($action == "import" or $action == "claim") then (.instance.legacyTag | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) else ((.instance | has("legacyTag")) | not) end) and
-         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode"]) | length == 0))
+         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode","xhttpPath","xhttpMode","paddingBytes","encryption","encryptionAuth"]) | length == 0))
        end) and
       (.report | type == "object" and ((keys - ["callback","oneTimeToken"]) | length == 0)) and
       (.report.callback | type == "string" and test("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/-]*$")) and
@@ -6648,6 +6847,8 @@ kns_request_validate() {
     KNS_MACHINE_UUID=$(jq -r '.machineUuid' "$request")
     KNS_INSTANCE_ID=$(jq -r '.instance.id // empty' "$request")
     KNS_RUNTIME_ID=$(jq -r '.runtime.id' "$request")
+    kns_set_engine "$(jq -r '.runtime.engine' "$request")"
+    if [ "$KNS_ENGINE" = xray ] && [ "$KNS_RUNTIME_ID" != onebox-xray ]; then kns_emit_error invalid_request 'Xray 运行时 id 必须为 onebox-xray。'; return 1; fi
     KNS_IDEMPOTENCY_KEY=$(jq -r '.idempotencyKey' "$request")
     KNS_PROTOCOL=$(jq -r '.instance.protocol // empty' "$request")
     KNS_SECURITY=$(jq -r '.instance.options.security // empty' "$request")
@@ -6671,6 +6872,11 @@ kns_request_validate() {
     KNS_VMESS_SECURITY=$(jq -r '.instance.options.cipher // "auto"' "$request")
     KNS_CONGESTION=$(jq -r '.instance.options.congestionControl // "bbr"' "$request")
     KNS_UDP_RELAY=$(jq -r '.instance.options.udpRelayMode // "native"' "$request")
+    KNS_XHTTP_PATH=$(jq -r '.instance.options.xhttpPath // empty' "$request")
+    KNS_XHTTP_MODE=$(jq -r '.instance.options.xhttpMode // "auto"' "$request")
+    KNS_PADDING=$(jq -r '.instance.options.paddingBytes // "100-1000"' "$request")
+    KNS_ENC_MODE=$(jq -r '.instance.options.encryption // "native"' "$request")
+    KNS_ENC_AUTH=$(jq -r '.instance.options.encryptionAuth // "x25519"' "$request")
     KNS_LEGACY_TAG=$(jq -r '.instance.legacyTag // empty' "$request")
     KNS_CALLBACK_URL=$(jq -r '.report.callback' "$request")
     KNS_CALLBACK_TOKEN=$(jq -r '.report.oneTimeToken' "$request")
@@ -6686,15 +6892,19 @@ kns_request_validate() {
     case "$callback_host" in localhost|*.localhost|*.local) kns_emit_error invalid_request '回调必须使用可验证的 HTTPS 公网域名。'; return 1 ;; esac
     case "$KNS_COMMAND" in update-script|update-kernel) return 0 ;; esac
     case "$KNS_LISTEN_ADDR" in '::'|'0.0.0.0'|'127.0.0.1'|'::1') ;; *) kns_emit_error invalid_request 'listen.address 仅允许 ::、0.0.0.0、127.0.0.1 或 ::1。'; return 1 ;; esac
+    case "$KNS_ENGINE:$KNS_PROTOCOL" in
+      xray:vless-xhttp) ;;
+      xray:*|*:vless-xhttp) kns_emit_error unsupported_protocol '协议与运行时不匹配。'; return 1 ;;
+    esac
     case "$KNS_PROTOCOL:$KNS_SECURITY:$KNS_NETWORK" in
-      vless:reality:tcp) ;;
+      vless:reality:tcp|vless-xhttp:reality:tcp) ;;
       hysteria2::udp) ;;
       tuic::udp|anytls::tcp|trojan::tcp|vmess::tcp|shadowsocks::tcp+udp) ;;
       *) kns_emit_error unsupported_protocol '协议、传输类型不受支持或不匹配。'; return 1 ;;
     esac
-    case "$KNS_PROTOCOL" in vless|hysteria2|tuic|anytls|shadowsocks|trojan|vmess) ;; *) kns_emit_error unsupported_protocol '不支持该协议。'; return 1 ;; esac
+    case "$KNS_PROTOCOL" in vless|vless-xhttp|hysteria2|tuic|anytls|shadowsocks|trojan|vmess) ;; *) kns_emit_error unsupported_protocol '不支持该协议。'; return 1 ;; esac
     case "$KNS_PROTOCOL" in
-      vless)
+      vless|vless-xhttp)
         if [ -z "$KNS_SNI" ]; then
             resolve_reality_sni KNS_SNI || { kns_emit_error sni_selection_failed 'OneBox 无法自动优选 Reality SNI。'; return 1; }
         fi
@@ -6724,6 +6934,26 @@ kns_request_validate() {
     case "$KNS_VMESS_SECURITY" in auto|aes-128-gcm|chacha20-poly1305|zero|none) ;; *) kns_emit_error invalid_request 'VMess cipher 不受支持。'; return 1 ;; esac
     case "$KNS_CONGESTION" in bbr|cubic|new_reno) ;; *) kns_emit_error invalid_request 'congestionControl 不受支持。'; return 1 ;; esac
     case "$KNS_UDP_RELAY" in native|quic) ;; *) kns_emit_error invalid_request 'udpRelayMode 不受支持。'; return 1 ;; esac
+    if [ "$KNS_PROTOCOL" = vless-xhttp ]; then
+        jq -e '.instance.options | [.xhttpPath,.xhttpMode,.paddingBytes,.encryption,.encryptionAuth] | map(select(. != null)) | all(type == "string")' "$request" >/dev/null 2>&1 || { kns_emit_error invalid_request 'xhttp 选项必须是字符串。'; return 1; }
+        case "$KNS_XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) kns_emit_error invalid_request 'xhttpMode 不受支持。'; return 1 ;; esac
+        case "$KNS_ENC_MODE" in none|native|xorpub|random) ;; *) kns_emit_error invalid_request 'encryption 只支持 none、native、xorpub 或 random。'; return 1 ;; esac
+        case "$KNS_ENC_AUTH" in x25519|mlkem768) ;; *) kns_emit_error invalid_request 'encryptionAuth 只支持 x25519 或 mlkem768。'; return 1 ;; esac
+        if [ "$KNS_ENC_MODE" = none ] && jq -e '.instance.options | has("encryptionAuth")' "$request" >/dev/null 2>&1; then
+            kns_emit_error invalid_request 'encryption=none 时不能指定 encryptionAuth。'; return 1
+        fi
+        if [ -n "$KNS_XHTTP_PATH" ]; then
+            [[ "$KNS_XHTTP_PATH" =~ ^/[A-Za-z0-9._~/-]{0,126}$ ]] || { kns_emit_error invalid_request 'xhttpPath 必须以 / 开头，且只含字母、数字、. _ ~ / -。'; return 1; }
+        fi
+        if [ "$KNS_PADDING" != off ]; then
+            [[ "$KNS_PADDING" =~ ^([0-9]{1,5})(-([0-9]{1,5}))?$ ]] || { kns_emit_error invalid_request 'paddingBytes 必须为 N、MIN-MAX 或 off。'; return 1; }
+            if [ -n "${BASH_REMATCH[3]}" ] && [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[3]}" ]; then
+                kns_emit_error invalid_request 'paddingBytes 的最小值不能大于最大值。'; return 1
+            fi
+        fi
+    elif jq -e '.instance.options | has("xhttpPath") or has("xhttpMode") or has("paddingBytes") or has("encryption") or has("encryptionAuth")' "$request" >/dev/null 2>&1; then
+        kns_emit_error invalid_request 'xhttp 与 encryption 选项仅适用于 vless-xhttp。'; return 1
+    fi
     return 0
 }
 
@@ -6765,6 +6995,7 @@ kns_previous_value() {
 
 kns_generate_node() {
     local uuid password keys private_key public_key short_id tag="$KNS_TAG" port="$KNS_LISTEN_PORT"
+    if [ "$KNS_PROTOCOL" = vless-xhttp ]; then kns_generate_xray_node; return $?; fi
     KNS_CERT_SECURE=true
     kns_prepare_certificate || return 1
     if [ -n "$KNS_ALLOW_INSECURE" ]; then KNS_CLIENT_INSECURE="$KNS_ALLOW_INSECURE"; else [ "$KNS_CERT_SECURE" = true ] && KNS_CLIENT_INSECURE=false || KNS_CLIENT_INSECURE=true; fi
@@ -6855,9 +7086,9 @@ kns_callback() {
     payload=$(mktemp "$KNS_REQUEST_DIR/.callback.XXXXXX") || return 1; SB_OWNED_TEMP_FILES+=("$payload"); chmod 600 "$payload" || return 1
     conf=$(mktemp "$KNS_REQUEST_DIR/.curl.XXXXXX") || return 1; SB_OWNED_TEMP_FILES+=("$conf"); chmod 600 "$conf" || return 1
     response=$(mktemp "$KNS_REQUEST_DIR/.ack.XXXXXX") || return 1; SB_OWNED_TEMP_FILES+=("$response"); chmod 600 "$response" || return 1
-    jq -cn --arg job "$KNS_JOB_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg command "$KNS_COMMAND" \
+    jq -cn --arg job "$KNS_JOB_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg engine "$KNS_ENGINE" --arg command "$KNS_COMMAND" \
         --arg version "$KNS_ADAPTER_VERSION" --argjson node "${KNS_CLIENT:-null}" --argjson operation "${KNS_OPERATION_RESULT:-null}" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",runtime:{id:$runtime,engine:"sing-box"},instances:(if ($command == "uninstall" or $command == "update-script" or $command == "update-kernel") then [] else [$node] end),operationResult:$operation,artifactVersion:$version}' > "$payload" || return 1
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",runtime:{id:$runtime,engine:$engine},instances:(if ($command == "uninstall" or $command == "update-script" or $command == "update-kernel") then [] else [$node] end),operationResult:$operation,artifactVersion:$version}' > "$payload" || return 1
     printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$KNS_CALLBACK_TOKEN" > "$conf" || return 1
     http_code=$(curl --config "$conf" --proto '=https' --max-redirs 0 --fail --silent --show-error --connect-timeout 5 --max-time 15 \
         --request POST --data-binary "@$payload" --output "$response" --write-out '%{http_code}' "$KNS_CALLBACK_URL" 2>/dev/null) || return 1
@@ -6916,17 +7147,17 @@ kns_claim_legacy_config() {
     actual_transport="$KNS_NETWORK"
     listen_json=$(jq -cn --arg host "$actual_address" --arg transport "$actual_transport" --argjson port "$actual_port" '{host:$host,port:$port,transport:$transport}') || return 1
     request_hash=$(jq -cS '{machineUuid,runtime,instance}' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算接管请求摘要。'; return 1; }
-    backup_config || { kns_emit_error transaction_failed '无法创建接管事务备份；OneBox 配置未修改。'; return 1; }
-    apply_jq_config '.inbounds = ([.inbounds[]? | select(.tag != $old and .tag != $tag)] + [$inbound])' --arg old "$legacy_tag" --arg tag "$tag" --argjson inbound "$inbound_json" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error config_invalid '迁移旧节点配置失败，已尝试回滚。'; return 1; }
-    if ! check_kernel_config "$CONFIG_FILE" >/dev/null 2>&1 || ! restart_service >/dev/null 2>&1; then
-        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+    kns_tx_begin || { kns_emit_error transaction_failed '无法创建接管事务备份；OneBox 配置未修改。'; return 1; }
+    apply_jq_config '.inbounds = ([.inbounds[]? | select(.tag != $old and .tag != $tag)] + [$inbound])' --arg old "$legacy_tag" --arg tag "$tag" --argjson inbound "$inbound_json" || { kns_restore; kns_emit_error config_invalid '迁移旧节点配置失败，已尝试回滚。'; return 1; }
+    if ! kns_reload; then
+        kns_restore
         kns_emit_error service_reload_failed '接管后配置校验或共享服务重载失败，已尝试回滚。'; return 1
     fi
-    mkdir -p "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法创建接管实例目录。'; return 1; }
-    manifest=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg protocol "$KNS_CLIENT_PROTOCOL" --arg tag "$tag" --arg hash "$request_hash" --arg key "$KNS_IDEMPOTENCY_KEY" --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson listen "$listen_json" --argjson inbound "$inbound_json" --argjson client "$KNS_CLIENT" '{schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:$protocol,tag:$tag,requestHash:$hash,idempotencyKey:$key,lastAction:"claim",listen:$listen,inbound:$inbound,client:$client,enabled:true,updatedAt:$timestamp}') || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法生成接管实例清单。'; return 1; }
-    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法写入接管实例清单。'; return 1; }
-    if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$KNS_INSTANCE_FILE"; then rm -f "$tmp"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法原子提交接管实例清单。'; return 1; fi
-    if ! kns_callback; then restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error callback_failed '接管结果回调失败；配置与实例清单已尝试回滚。'; return 1; fi
+    mkdir -p "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" || { kns_restore; kns_emit_error state_write_failed '无法创建接管实例目录。'; return 1; }
+    manifest=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg protocol "$KNS_CLIENT_PROTOCOL" --arg tag "$tag" --arg hash "$request_hash" --arg key "$KNS_IDEMPOTENCY_KEY" --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson listen "$listen_json" --argjson inbound "$inbound_json" --argjson client "$KNS_CLIENT" '{schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:$protocol,tag:$tag,requestHash:$hash,idempotencyKey:$key,lastAction:"claim",listen:$listen,inbound:$inbound,client:$client,enabled:true,updatedAt:$timestamp}') || { kns_restore; kns_emit_error state_write_failed '无法生成接管实例清单。'; return 1; }
+    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { kns_restore; kns_emit_error state_write_failed '无法写入接管实例清单。'; return 1; }
+    if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$KNS_INSTANCE_FILE"; then rm -f "$tmp"; kns_restore; kns_emit_error state_write_failed '无法原子提交接管实例清单。'; return 1; fi
+    if ! kns_callback; then kns_restore; kns_emit_error callback_failed '接管结果回调失败；配置与实例清单已尝试回滚。'; return 1; fi
     kns_commit_after_callback
     kns_open_instance_firewall "$actual_port" "$actual_transport" || printf '[警告] 接管已完成，但无法确认监听端口 %s/%s 的防火墙规则。\n' "$actual_port" "$actual_transport" >&2
     kns_emit_result claim "$KNS_INSTANCE_ID" true true installed L0
@@ -7035,6 +7266,7 @@ kns_close_instance_firewall() {
 
 kns_enable_conflicts() {
     local tag="$1" port="$2" address="$3" network="$4" conflict=false
+    if [ "$KNS_ENGINE" = xray ]; then kns_xray_conflict "$tag" "$port" "$address"; return $?; fi
     if [ "$network" != tcp ] && hopping_port_reserved "$port"; then return 0; fi
     case "$network" in
       tcp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type != "hysteria2" and .type != "tuic") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
@@ -7042,11 +7274,22 @@ kns_enable_conflicts() {
       tcp+udp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
       *) return 2 ;;
     esac
-    [ "$conflict" = true ]
+    [ "$conflict" != true ] || return 0
+    [ "$network" != udp ] || return 1
+    check_port_in_xray_config "$port" tcp "$tag"
 }
 
 kns_commit_after_callback() {
-    local backup="${CONFIG_TX_DIR:-}"
+    local backup
+    if [ "$KNS_ENGINE" = xray ]; then
+        backup="${XRAY_TX_DIR:-}"
+        [ -z "$backup" ] && return 0
+        if xray_tx_commit; then return 0; fi
+        printf '[警告] 回调已确认成功且本机配置已生效，但事务备份清理失败；保留备份供检查：%s\n' "$backup" >&2
+        XRAY_TX_DIR=""
+        return 0
+    fi
+    backup="${CONFIG_TX_DIR:-}"
     [ -z "$backup" ] && return 0
     if commit_config; then return 0; fi
     printf '[警告] 回调已确认成功且本机配置已生效，但事务备份清理失败；保留备份供检查：%s\n' "$backup" >&2
@@ -7063,6 +7306,7 @@ kns_apply() {
     fi
     request_hash=$(jq -cS '{machineUuid,runtime,instance}' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算请求摘要。'; return 1; }
     if [ -f "$KNS_INSTANCE_FILE" ]; then
+        kns_manifest_engine_ok "$KNS_INSTANCE_FILE" || { kns_emit_error instance_conflict '实例属于另一个运行时，不能跨内核重配置。'; return 1; }
         old_tag=$(jq -er '.tag' "$KNS_INSTANCE_FILE") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
         [ "$(jq -r '.machineUuid' "$KNS_INSTANCE_FILE")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
         [ "$old_tag" = "$KNS_TAG" ] || { kns_emit_error instance_conflict '实例 tag 与确定性 KNS tag 不一致。'; return 1; }
@@ -7087,46 +7331,55 @@ kns_apply() {
             KNS_INBOUND=$(jq -c '.inbound' "$KNS_INSTANCE_FILE") || return 1
             KNS_CLIENT_PROTOCOL=$(jq -r '.protocol' "$KNS_INSTANCE_FILE") || return 1
             if [ "$KNS_INBOUND" = null ]; then kns_emit_error invalid_state '实例清单缺少配置片段。'; return 1; fi
-            if jq -e --arg tag "$KNS_TAG" --argjson expected "$KNS_INBOUND" '.inbounds[]? | select(.tag == $tag) | . == $expected' "$CONFIG_FILE" >/dev/null 2>&1; then
+            if jq -e --arg tag "$KNS_TAG" --argjson expected "$KNS_INBOUND" '.inbounds[]? | select(.tag == $tag) | . == $expected' "$KNS_CFG" >/dev/null 2>&1; then
                 KNS_CHANGED=false; installed=true; changed=false
             else
                 reuse_existing=1
             fi
         fi
-    elif jq -e --arg tag "$KNS_TAG" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
+    elif jq -e --arg tag "$KNS_TAG" '.inbounds[]? | select(.tag == $tag)' "$KNS_CFG" >/dev/null 2>&1; then
         kns_emit_error instance_conflict '配置中已存在同名 tag，但没有 KNS 所有权清单。'; return 1
     fi
     if [ "$changed" = true ]; then
+        if [ "$KNS_ENGINE" = xray ]; then
+            conflict=false; kns_xray_conflict "$KNS_TAG" "$KNS_LISTEN_PORT" "$KNS_LISTEN_ADDR"
+            case $? in 0) conflict=true ;; 1) ;; *) kns_emit_error config_invalid '无法核对端口冲突。'; return 1 ;; esac
+        else
         case "$KNS_NETWORK" in
           tcp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type != "hysteria2" and .type != "tuic") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
           udp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
           tcp+udp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
         esac
+        if [ "$KNS_NETWORK" != udp ] && check_port_in_xray_config "$KNS_LISTEN_PORT" tcp "$KNS_TAG"; then conflict=true; fi
+        fi
         [ "$conflict" != true ] || { kns_emit_error port_in_use '监听端口与现有 OneBox 节点的传输协议冲突。'; return 1; }
-        backup_config || { kns_emit_error transaction_failed '无法创建配置和实例状态备份。'; return 1; }
+        kns_tx_begin || { kns_emit_error transaction_failed '无法创建配置和实例状态备份。'; return 1; }
         if [ "$reuse_existing" != 1 ]; then
-            kns_generate_node || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error node_generation_failed '无法生成协议配置或客户端凭据。'; return 1; }
+            kns_generate_node || { kns_restore; kns_emit_error node_generation_failed '无法生成协议配置或客户端凭据。'; return 1; }
             if [ "$KNS_CERT" != "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" ]; then
-                rm -f -- "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.key" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法清理旧实例证书。'; return 1; }
+                rm -f -- "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.key" || { kns_restore; kns_emit_error state_write_failed '无法清理旧实例证书。'; return 1; }
             fi
         fi
-        apply_jq_config '.inbounds = ([.inbounds[] | select(.tag != $tag)] + [$inbound])' --arg tag "$KNS_TAG" --argjson inbound "$KNS_INBOUND" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error config_invalid '生成或写入 sing-box 配置失败，已尝试回滚。'; return 1; }
-        if ! check_kernel_config "$CONFIG_FILE" >/dev/null 2>&1 || ! restart_service >/dev/null 2>&1; then
-            restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        if [ "$KNS_ENGINE" = xray ]; then
+            kns_xray_secrets_save "${old_port:-}" || { kns_restore; kns_emit_error state_write_failed '无法保存 Xray 节点密钥记录。'; return 1; }
+        fi
+        kns_cfg_apply '.inbounds = ([.inbounds[] | select(.tag != $tag)] + [$inbound])' --arg tag "$KNS_TAG" --argjson inbound "$KNS_INBOUND" || { kns_restore; kns_emit_error config_invalid '生成或写入 sing-box 配置失败，已尝试回滚。'; return 1; }
+        if ! kns_reload; then
+            kns_restore
             kns_emit_error service_reload_failed '配置校验或共享服务重载失败，已尝试回滚。'; return 1
         fi
-        mkdir -p "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法创建实例登记目录。'; return 1; }
+        mkdir -p "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" || { kns_restore; kns_emit_error state_write_failed '无法创建实例登记目录。'; return 1; }
         listen_json=$(jq -cn --arg host "$KNS_LISTEN_ADDR" --arg transport "$KNS_NETWORK" --argjson port "$KNS_LISTEN_PORT" '{host:$host,port:$port,transport:$transport}')
-        inbound_json=$(jq -c --arg tag "$KNS_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法读取已应用的节点配置。'; return 1; }
-        manifest=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg protocol "$KNS_CLIENT_PROTOCOL" --arg tag "$KNS_TAG" --arg hash "$request_hash" --arg key "$KNS_IDEMPOTENCY_KEY" --arg action "$KNS_COMMAND" --arg updated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson listen "$listen_json" --argjson inbound "$inbound_json" --argjson client "$KNS_CLIENT" '{schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:$protocol,tag:$tag,requestHash:$hash,idempotencyKey:$key,lastAction:$action,listen:$listen,inbound:$inbound,client:$client,updatedAt:$updated}') || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法生成实例登记文件。'; return 1; }
-        tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法写入实例登记文件。'; return 1; }
-        if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$KNS_INSTANCE_FILE"; then rm -f "$tmp"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法原子提交实例登记文件。'; return 1; fi
+        inbound_json=$(jq -c --arg tag "$KNS_TAG" '.inbounds[] | select(.tag == $tag)' "$KNS_CFG") || { kns_restore; kns_emit_error state_write_failed '无法读取已应用的节点配置。'; return 1; }
+        manifest=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg protocol "$KNS_CLIENT_PROTOCOL" --arg tag "$KNS_TAG" --arg hash "$request_hash" --arg key "$KNS_IDEMPOTENCY_KEY" --arg action "$KNS_COMMAND" --arg updated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson listen "$listen_json" --argjson inbound "$inbound_json" --argjson client "$KNS_CLIENT" '{schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:$protocol,tag:$tag,requestHash:$hash,idempotencyKey:$key,lastAction:$action,listen:$listen,inbound:$inbound,client:$client,updatedAt:$updated}') || { kns_restore; kns_emit_error state_write_failed '无法生成实例登记文件。'; return 1; }
+        tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { kns_restore; kns_emit_error state_write_failed '无法写入实例登记文件。'; return 1; }
+        if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$KNS_INSTANCE_FILE"; then rm -f "$tmp"; kns_restore; kns_emit_error state_write_failed '无法原子提交实例登记文件。'; return 1; fi
         KNS_CHANGED=true
     else
         KNS_CHANGED=false
     fi
     if ! kns_callback; then
-        if [ -n "$CONFIG_TX_DIR" ]; then restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; fi
+        if kns_tx_active; then kns_restore; fi
         kns_emit_error callback_failed '节点数据回调失败；安装事务已尝试回滚。'; return 1
     fi
     kns_commit_after_callback
@@ -7147,28 +7400,30 @@ kns_uninstall() {
     fi
     tag=$(jq -er '.tag' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝删除 tag 与 instance_id 不匹配的实例。'; return 1; }
+    kns_manifest_engine_ok "$file" || { kns_emit_error instance_conflict '实例属于另一个运行时。'; return 1; }
     kns_require_no_hopping "$tag" || return 1
     [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
     port=$(jq -r '.listen.port' "$file")
     network=$(jq -r '.listen.transport' "$file")
-    type=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) | .type' "$CONFIG_FILE")
+    type=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) | .type // .protocol' "$KNS_CFG")
     if [ -z "$type" ]; then
         manifest_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "true" end' "$file") || return 1
         [ "$manifest_enabled" = false ] || { kns_emit_error not_found '实例清单存在，但共享配置中找不到对应节点。'; return 1; }
         type=$(jq -r '.protocol' "$file")
     fi
     [ -n "$type" ] && [ "$port" != null ] && [ -n "$network" ] || { kns_emit_error not_found '实例清单存在，但缺少有效的监听信息。'; return 1; }
-    backup_config || { kns_emit_error transaction_failed '无法创建卸载事务备份。'; return 1; }
-    apply_jq_config 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error config_invalid '移除目标节点配置失败，已尝试回滚。'; return 1; }
-    rm -f -- "$file" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '移除实例登记文件失败，已尝试回滚。'; return 1; }
-    rm -f -- "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.key" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '移除实例证书失败，已尝试回滚。'; return 1; }
-    if ! check_kernel_config "$CONFIG_FILE" >/dev/null 2>&1 || ! restart_service >/dev/null 2>&1; then
-        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+    kns_tx_begin || { kns_emit_error transaction_failed '无法创建卸载事务备份。'; return 1; }
+    kns_cfg_apply 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { kns_restore; kns_emit_error config_invalid '移除目标节点配置失败，已尝试回滚。'; return 1; }
+    kns_engine_remove_state "$port" || { kns_restore; kns_emit_error state_write_failed '无法清理 Xray 节点密钥记录。'; return 1; }
+    rm -f -- "$file" || { kns_restore; kns_emit_error state_write_failed '移除实例登记文件失败，已尝试回滚。'; return 1; }
+    rm -f -- "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.key" || { kns_restore; kns_emit_error state_write_failed '移除实例证书失败，已尝试回滚。'; return 1; }
+    if ! kns_reload; then
+        kns_restore
         kns_emit_error service_reload_failed '卸载后配置校验或服务重载失败，已尝试回滚。'; return 1
     fi
     KNS_CLIENT=null
     if ! kns_callback; then
-        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_restore
         kns_emit_error callback_failed '卸载结果回调失败；安装事务已尝试回滚。'; return 1
     fi
     kns_commit_after_callback
@@ -7181,12 +7436,13 @@ kns_toggle() {
     [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_error not_found '实例登记文件不存在。'; return 1; }
     tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝修改 tag 与 instance_id 不匹配的实例。'; return 1; }
+    kns_manifest_engine_ok "$file" || { kns_emit_error instance_conflict '实例属于另一个运行时。'; return 1; }
     kns_require_no_hopping "$tag" || return 1
     [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
     inbound=$(jq -c '.inbound' "$file") || return 1
     [ "$inbound" != null ] || { kns_emit_error invalid_state '实例登记文件缺少配置片段。'; return 1; }
     port=$(jq -r '.listen.port' "$file"); network=$(jq -r '.listen.transport' "$file")
-    if jq -e --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then enabled_now=true; else enabled_now=false; fi
+    if jq -e --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$KNS_CFG" >/dev/null 2>&1; then enabled_now=true; else enabled_now=false; fi
     manifest_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "true" end' "$file") || return 1
     if [ "$KNS_COMMAND" = enable ] && [ "$enabled_now" = true ] && [ "$manifest_enabled" = true ]; then
         KNS_CLIENT=$(jq -c '.client' "$file") || return 1; KNS_CLIENT_PROTOCOL=$(jq -r '.protocol' "$file") || return 1
@@ -7209,25 +7465,25 @@ kns_toggle() {
             [ "$conflict" -eq 1 ] || { kns_emit_error config_invalid '无法核对启用节点的端口冲突。'; return 1; }
         fi
     fi
-    backup_config || { kns_emit_error transaction_failed '无法创建配置和实例状态备份。'; return 1; }
+    kns_tx_begin || { kns_emit_error transaction_failed '无法创建配置和实例状态备份。'; return 1; }
     if [ "$KNS_COMMAND" = disable ]; then
-        apply_jq_config 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error config_invalid '停用目标实例失败，已尝试回滚。'; return 1; }
+        kns_cfg_apply 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { kns_restore; kns_emit_error config_invalid '停用目标实例失败，已尝试回滚。'; return 1; }
         updated=false
     else
-        apply_jq_config '.inbounds = ([.inbounds[]? | select(.tag != $tag)] + [$inbound])' --arg tag "$tag" --argjson inbound "$inbound" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error config_invalid '启用目标实例失败，已尝试回滚。'; return 1; }
+        kns_cfg_apply '.inbounds = ([.inbounds[]? | select(.tag != $tag)] + [$inbound])' --arg tag "$tag" --argjson inbound "$inbound" || { kns_restore; kns_emit_error config_invalid '启用目标实例失败，已尝试回滚。'; return 1; }
         updated=true
     fi
-    if ! check_kernel_config "$CONFIG_FILE" >/dev/null 2>&1 || ! restart_service >/dev/null 2>&1; then
-        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+    if ! kns_reload; then
+        kns_restore
         kns_emit_error service_reload_failed '实例状态变更后配置校验或共享服务重载失败，已尝试回滚。'; return 1
     fi
-    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法更新实例登记文件。'; return 1; }
+    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { kns_restore; kns_emit_error state_write_failed '无法更新实例登记文件。'; return 1; }
     if ! jq --argjson enabled "$updated" --arg action "$KNS_COMMAND" --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '.enabled=$enabled | .lastAction=$action | .updatedAt=$timestamp' "$file" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$file"; then
-        rm -f "$tmp"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法提交实例启停状态。'; return 1
+        rm -f "$tmp"; kns_restore; kns_emit_error state_write_failed '无法提交实例启停状态。'; return 1
     fi
-    KNS_CLIENT=$(jq -c '.client' "$file") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
-    KNS_CLIENT_PROTOCOL=$(jq -r '.protocol' "$file") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
-    if ! kns_callback; then restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error callback_failed '实例状态回调失败，配置变更已尝试回滚。'; return 1; fi
+    KNS_CLIENT=$(jq -c '.client' "$file") || { kns_restore; return 1; }
+    KNS_CLIENT_PROTOCOL=$(jq -r '.protocol' "$file") || { kns_restore; return 1; }
+    if ! kns_callback; then kns_restore; kns_emit_error callback_failed '实例状态回调失败，配置变更已尝试回滚。'; return 1; fi
     kns_commit_after_callback
     if [ "$KNS_COMMAND" = enable ]; then
         kns_open_instance_firewall "$port" "$network" || printf '[警告] 无法为已启用实例放行监听端口 %s/%s。\n' "$port" "$network" >&2
@@ -7271,7 +7527,7 @@ kns_dispatch() {
         ensure_deps jq curl wget tar gzip sha256sum || { kns_emit_error missing_dependency 'sing-box 内核升级需要 jq、curl/wget、tar、gzip 和 sha256sum。'; return 1; }
         kns_request_validate || return 1
         require_config || { kns_emit_error onebox_not_installed 'OneBox 配置不存在。'; return 1; }
-        kns_update_kernel ;;
+        if [ "$KNS_ENGINE" = xray ]; then kns_update_xray_kernel; else kns_update_kernel; fi ;;
       uninstall)
         ensure_deps jq curl || { kns_emit_error missing_dependency 'OneBox 需要 jq 和 curl。'; return 1; }
         kns_request_validate || return 1
@@ -7280,11 +7536,13 @@ kns_dispatch() {
       import)
         command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || { kns_emit_error missing_dependency '旧节点导入需要 jq 和 curl；未安装依赖，也未修改 OneBox 配置。'; return 1; }
         kns_request_validate || return 1
+        [ "$KNS_ENGINE" != xray ] || { kns_emit_error unsupported_protocol 'Xray 节点暂不支持导入。'; return 1; }
         require_config readonly || { kns_emit_error onebox_not_installed 'OneBox 配置不存在或不可读。'; return 1; }
         kns_import_legacy ;;
       claim)
         ensure_deps jq curl sha256sum || { kns_emit_error missing_dependency '接管旧节点需要 jq、curl 和 sha256sum。'; return 1; }
         kns_request_validate || return 1
+        [ "$KNS_ENGINE" != xray ] || { kns_emit_error unsupported_protocol 'Xray 节点暂不支持接管。'; return 1; }
         require_config || { kns_emit_error onebox_not_installed 'OneBox 配置不存在。'; return 1; }
         kns_import_legacy ;;
       enable|disable)
@@ -7297,6 +7555,7 @@ kns_dispatch() {
         ensure_deps jq curl sha256sum || { kns_emit_error missing_dependency 'OneBox 需要 jq、curl 和 sha256sum。'; return 1; }
         kns_request_validate || return 1
         require_config || { kns_emit_error onebox_not_installed '请先执行 onebox install。'; return 1; }
+        if [ "$KNS_ENGINE" = xray ]; then kns_prepare_xray || return 1; fi
         kns_apply ;;
     esac
 }
