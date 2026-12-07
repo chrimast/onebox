@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.13"
+ONEBOX_SCRIPT_VERSION="1.0.14"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -5999,7 +5999,7 @@ argo 选项:
   --cf-token-file PATH（或环境变量 CF_Token；也支持 CF_Key + CF_Email）
   --validation http 必须同时指定 --http01-ready
 通用: --non-interactive/-n、--yes/-y、--help/-h
-日志: --lines 1..1000、--source service|install；--tag NAME 查看已登记隧道
+日志: --lines 1..1000、--source service|install；--tag NAME 查看已登记隧道；--core xray 查看 Xray 服务日志
 卸载: --keep-bbr 可保留网络参数和恢复记录
 退出码: 0 成功；1 操作失败/服务未运行；2 参数错误；3 环境不支持；75 另一个操作正在运行
 EOF
@@ -6095,7 +6095,7 @@ parse_cli() {
     for option in "${used_options[@]}"; do
         case "$CLI_COMMAND:$option" in
             add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|uninstall:--keep-bbr) ;;
-            logs:--lines|logs:--source|logs:--tag) ;;
+            logs:--lines|logs:--source|logs:--tag|logs:--core) ;;
             update:--core|add:--xhttp-path|add:--xhttp-mode|add:--padding|add:--enc|add:--enc-auth|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
             add:--sni-region|add:--sni-category|add:--sni-hosts|add:--sni-jobs|add:--sni-samples|add:--sni-timeout) ;;
             *) die "命令 $CLI_COMMAND 不接受选项 $option。" 2 ;;
@@ -6105,6 +6105,7 @@ parse_cli() {
     [[ "$CLI_LINES" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$CLI_LINES" -le 1000 ] || die '--lines 必须为 1–1000 的整数。' 2
     case "$CLI_LOG_SOURCE" in service|install) ;; *) die '--source 只能为 service 或 install。' 2 ;; esac
     [ "$CLI_LOG_SOURCE" != install ] || [ -z "$CLI_TAG" ] || die '--source install 不支持 --tag。' 2
+    [ "$CLI_COMMAND" != logs ] || [ "$CLI_CORE" != xray ] || [ "$CLI_LOG_SOURCE" != install ] || die '--source install 不支持 --core xray。' 2
     [ -z "$CLI_PORT" ] || { [[ "$CLI_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$CLI_PORT" -le 65535 ]; } || die '端口必须为 1–65535 的整数。' 2
     [[ "$CLI_HOP_INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$CLI_HOP_INTERVAL" -ge 5 ] && [ "$CLI_HOP_INTERVAL" -le 3600 ] || die '--hop-interval 必须为 5–3600 秒。' 2
     case "$CLI_LINK_FORMAT" in uri|mihomo|sing-box) ;; *) die '--format 只能为 uri、mihomo 或 sing-box。' 2 ;; esac
@@ -6240,21 +6241,29 @@ managed_service_state() {
     printf '%s\n' "$state"
 }
 
+# True when only the optional Xray runtime exists: sing-box was never installed here.
+onebox_xray_only() {
+    [ ! -e /usr/local/lib/onebox/sing-box ] && [ ! -e "$CONFIG_FILE" ] &&
+        [ "$(managed_service_state onebox)" = not-installed ] &&
+        { [ -e "$XRAY_BIN" ] || [ -e "$XRAY_CONFIG_FILE" ]; }
+}
+
 cli_status() {
-    local state rc=0
+    local state rc=0 xray_only=0
+    onebox_xray_only && xray_only=1
     printf 'system: Linux %s; package-manager: %s; init: %s\n' "$ARCH" "$PACKAGE_MANAGER" "$SERVICE_MANAGER"
     if kernel_ok; then
         /usr/local/lib/onebox/sing-box version | head -n 1
     elif [ -e /usr/local/lib/onebox/sing-box ]; then
         printf 'sing-box: 无法运行\n'; rc=1
     else
-        printf 'sing-box: 未安装\n'; rc=1
+        printf 'sing-box: 未安装\n'; [ "$xray_only" = 1 ] || rc=1
     fi
     if [ -r "$CONFIG_FILE" ]; then printf 'config: present\n'
-    else printf 'config: missing-or-unreadable\n'; rc=1; fi
+    else printf 'config: missing-or-unreadable\n'; [ "$xray_only" = 1 ] || rc=1; fi
     state=$(managed_service_state onebox)
     printf 'service: %s\n' "$state"
-    [ "$state" = active ] || rc=1
+    [ "$state" = active ] || [ "$xray_only" = 1 ] || rc=1
     # Xray is optional: report it only when installed, and never fail status for its absence.
     if [ -e "$XRAY_BIN" ] || [ "$(managed_service_state "$XRAY_SERVICE")" != not-installed ]; then
         if xray_ok; then printf 'xray: %s\n' "$(xray_current_version)"
@@ -6281,7 +6290,9 @@ cli_doctor() {
     local -a registered=()
     printf 'onebox 只读体检（不会安装依赖、下载脚本或更改服务）\n'
     cli_status || rc=1
-    if ! command -v jq >/dev/null 2>&1; then
+    if onebox_xray_only; then
+        printf '[提示] 仅安装了 Xray 运行时，未安装 sing-box；跳过 sing-box 配置检查。\n'
+    elif ! command -v jq >/dev/null 2>&1; then
         printf '[待检查] 缺少 jq，无法检查配置 JSON 及引用证书；请安装 jq 后重试。\n'
         rc=1
     elif [ ! -r "$CONFIG_FILE" ] ||
@@ -6331,7 +6342,40 @@ cli_doctor() {
             fi
         done
     fi
-    [ "$rc" = 0 ] || printf '[提示] 服务异常可执行 onebox logs；安装排障可执行 onebox logs --source install。\n'
+    if [ -e "$XRAY_BIN" ] || [ -e "$XRAY_CONFIG_FILE" ] || [ "$(managed_service_state "$XRAY_SERVICE")" != not-installed ]; then
+        cli_doctor_xray || rc=1
+    fi
+    [ "$rc" = 0 ] || printf '[提示] 服务异常可执行 onebox logs（Xray 节点加 --core xray）；安装排障可执行 onebox logs --source install。\n'
+    return "$rc"
+}
+
+cli_doctor_xray() {
+    local rc=0 count state
+    if ! xray_ok; then printf '[异常] Xray 内核缺失或无法运行: %s\n' "$XRAY_BIN"; rc=1; fi
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '[待检查] 缺少 jq，无法检查 Xray 配置。\n'; return 1
+    fi
+    if [ ! -r "$XRAY_CONFIG_FILE" ] ||
+       ! count=$(jq -er 'if type == "object" and (.inbounds | type) == "array" then (.inbounds | length) else error("invalid inbounds") end' "$XRAY_CONFIG_FILE" 2>/dev/null); then
+        printf '[异常] Xray 配置 JSON 不可读或缺少 inbounds 数组。\n'; return 1
+    fi
+    printf '[正常] Xray 配置 JSON，节点数: %s\n' "$count"
+    if xray_ok; then
+        if "$XRAY_BIN" run -test -c "$XRAY_CONFIG_FILE" >/dev/null 2>&1; then printf '[正常] Xray 配置校验通过。\n'
+        else printf '[异常] Xray 配置校验失败，请执行 xray run -test -c %s 查看原因。\n' "$XRAY_CONFIG_FILE"; rc=1; fi
+    fi
+    state=$(managed_service_state "$XRAY_SERVICE")
+    printf 'xray-service: %s\n' "$state"
+    if [ "$count" -gt 0 ] && [ "$state" != active ]; then printf '[异常] 存在 Xray 节点但服务未运行。\n'; rc=1
+    elif [ "$count" -eq 0 ] && [ "$state" = active ]; then printf '[提醒] 没有 Xray 节点但服务仍在运行。\n'; fi
+    if [ "$count" -gt 0 ] && command -v ss >/dev/null 2>&1; then
+        local port missing=""
+        for port in $(jq -r '.inbounds[]? | select(.port != null) | .port' "$XRAY_CONFIG_FILE"); do
+            ss -H -lnt "( sport = :$port )" 2>/dev/null | grep -q . || missing+=" $port"
+        done
+        if [ -n "$missing" ]; then printf '[异常] Xray 节点端口未在监听:%s\n' "$missing"; rc=1
+        else printf '[正常] Xray 节点端口均在监听。\n'; fi
+    fi
     return "$rc"
 }
 
@@ -6347,7 +6391,10 @@ cli_logs() {
         tail -n "$CLI_LINES" -- "$latest"
         return $?
     fi
-    if [ -n "$CLI_TAG" ]; then
+    if [ "$CLI_CORE" = xray ]; then
+        [ -z "$CLI_TAG" ] || { printf '[错误] --core xray 不支持 --tag。\n' >&2; return 1; }
+        svc="$XRAY_SERVICE"
+    elif [ -n "$CLI_TAG" ]; then
         load_secrets || return 1
         svc="cloudflared-$CLI_TAG"
         case ",${ARGO_SERVICES:-}," in

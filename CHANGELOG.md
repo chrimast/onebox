@@ -2,6 +2,12 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.14] - 2026-12-07
+
+- `onebox doctor` now checks the optional Xray runtime: binary, `xray.json`, `xray run -test`, service state and listening ports. A host with only Xray no longer reports the missing sing-box as a fault.
+- `onebox logs --core xray` shows the `onebox-xray` service log; `--core xray` cannot be combined with `--tag` or `--source install`.
+- `onebox status` keeps reporting Xray only when it is installed, and does not fail an Xray-only host.
+
 ## [1.0.13] - 2026-12-07
 
 - Add an optional Xray-core runtime (`onebox-xray`, own binary, `xray.json` and service) next to sing-box: `onebox update --core xray` and `onebox add --protocol xhttp-reality` create VLESS + XHTTP + Reality + vision nodes with VLESS Encryption (default `native`) and XHTTP padding. `list`, `links`, `delete`, `status` and `uninstall` cover both runtimes.
