@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.15"
+ONEBOX_SCRIPT_VERSION="1.0.16"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -6973,17 +6973,21 @@ kns_restore_script_backup() {
 }
 
 kns_update_script() {
-    local expected source actual backup='' current changed=false original_mode
-    expected=$(jq -r '.upgrade.scriptSha256' "$KNS_REQUEST_FILE") || return 1
-    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { kns_emit_error invalid_request '固定的 OneBox 脚本 SHA-256 无效。'; return 1; }
-    source=$(readlink -f -- "${BASH_SOURCE[0]}") || { kns_emit_error script_source_unavailable '无法定位已校验的 OneBox 安装脚本。'; return 1; }
-    [ -f "$source" ] && [ ! -L "$source" ] && valid_script_file "$source" || { kns_emit_error script_source_invalid '已校验的 OneBox 脚本结构或语法无效。'; return 1; }
+    local expected source actual target backup='' current changed=false original_mode
+    expected=$(jq -r '.upgrade.scriptSha256 // empty' "$KNS_REQUEST_FILE") || return 1
+    [ -z "$expected" ] || [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { kns_emit_error invalid_request '指定的 OneBox 脚本 SHA-256 无效。'; return 1; }
+    source=$(readlink -f -- "${BASH_SOURCE[0]}") || { kns_emit_error script_source_unavailable '无法定位本次下载的 OneBox 安装脚本。'; return 1; }
+    [ -f "$source" ] && [ ! -L "$source" ] && valid_script_file "$source" || { kns_emit_error script_source_invalid '下载的 OneBox 脚本结构或语法无效。'; return 1; }
     actual=$(sha256sum "$source" | awk '{print $1}') || return 1
-    [ "$actual" = "$expected" ] || { kns_emit_error script_digest_mismatch 'OneBox 脚本与 KNS 固定 SHA-256 不匹配。'; return 1; }
+    # Without an explicit digest the script that was just downloaded from main is the target.
+    if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
+        kns_emit_error script_digest_mismatch 'OneBox 脚本与指定的 SHA-256 不匹配。'; return 1
+    fi
+    target="$actual"
     [ -f /usr/local/bin/onebox ] && [ ! -L /usr/local/bin/onebox ] || { kns_emit_error onebox_script_missing '未找到可安全替换的 /usr/local/bin/onebox 管理脚本。'; return 1; }
     original_mode=$(stat -c '%a' -- /usr/local/bin/onebox) || { kns_emit_error onebox_script_mode_unavailable '无法读取现有 OneBox 管理脚本权限。'; return 1; }
     current=$(sha256sum /usr/local/bin/onebox | awk '{print $1}') || return 1
-    if [ "$current" != "$expected" ]; then
+    if [ "$current" != "$target" ]; then
         backup=$(mktemp /usr/local/bin/.onebox.rollback.XXXXXX) || return 1
         cp -p /usr/local/bin/onebox "$backup" && chmod 700 "$backup" || { rm -f -- "$backup"; return 1; }
         if ! fetch_script "$source"; then
@@ -6991,14 +6995,14 @@ kns_update_script() {
             return 1
         fi
         actual=$(sha256sum /usr/local/bin/onebox | awk '{print $1}') || actual=''
-        if [ "$actual" != "$expected" ]; then
+        if [ "$actual" != "$target" ]; then
             kns_restore_script_backup "$backup" "$original_mode" || kns_emit_error script_rollback_failed '脚本校验失败，旧脚本恢复失败；请使用 OneBox 管理脚本恢复记录。'
-            kns_emit_error script_verification_failed 'OneBox 管理脚本更新后 SHA-256 核验失败，已尝试恢复旧脚本。'
+            kns_emit_error script_verification_failed 'OneBox 管理脚本更新后核验失败，已尝试恢复旧脚本。'
             return 1
         fi
         changed=true
     fi
-    KNS_OPERATION_RESULT=$(jq -cn --arg version "$ONEBOX_SCRIPT_VERSION" --arg before "$current" --arg after "$expected" --argjson changed "$changed" \
+    KNS_OPERATION_RESULT=$(jq -cn --arg version "$ONEBOX_SCRIPT_VERSION" --arg before "$current" --arg after "$target" --argjson changed "$changed" \
         '{type:"script_update",version:$version,previousSha256:$before,scriptSha256:$after,changed:$changed}') || return 1
     if ! kns_callback; then
         if [ -n "$backup" ] && ! kns_restore_script_backup "$backup" "$original_mode"; then
@@ -7053,7 +7057,7 @@ kns_request_validate() {
       (.idempotencyKey | type == "string" and test("^[A-Za-z0-9._:-]{1,256}$")) and
       (.runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and (.engine == "sing-box" or .engine == "xray") and (.id | type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))) and
       (if $action == "update-script" then
-         .instance == null and (.upgrade | type == "object" and ((keys - ["scriptSha256"]) | length == 0) and (.scriptSha256 | type == "string" and test("^[0-9a-f]{64}$")))
+         .instance == null and ((.upgrade // {}) | type == "object" and ((keys - ["scriptSha256"]) | length == 0) and ((.scriptSha256 // "") | type == "string" and test("^([0-9a-f]{64})?$")))
        elif $action == "update-kernel" then
          .instance == null and (.upgrade | type == "object" and ((keys - ["version"]) | length == 0) and .version == "latest")
        else

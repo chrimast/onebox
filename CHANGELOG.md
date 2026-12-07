@@ -2,6 +2,10 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.16] - 2026-12-07
+
+- KNS script update no longer requires a pinned SHA-256: without `upgrade.scriptSha256` the script just downloaded from `main` is the target. A digest, when given, is still enforced.
+
 ## [1.0.15] - 2026-12-07
 
 - Add an interactive Xray menu (`x` in the main menu): add a VLESS + XHTTP + Reality node with prompted mode, path, padding and VLESS Encryption, list and show links, delete, start/stop/restart, update the Xray core, and run the Xray health check with recent logs.
