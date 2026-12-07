@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.14"
+ONEBOX_SCRIPT_VERSION="1.0.15"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -5292,6 +5292,158 @@ uninstall_all() {
         echo -e "${GREEN}[完成] 已卸载 sing-box、管理脚本和节点配置。${PLAIN}"
 }
 
+xray_menu_tags() {
+    XRAY_MENU_TAGS=()
+    [ -f "$XRAY_CONFIG_FILE" ] || return 0
+    mapfile -t XRAY_MENU_TAGS < <(jq -r '.inbounds[]? | select(.tag != null) | .tag' "$XRAY_CONFIG_FILE")
+}
+
+xray_menu_select() {
+    local i idx
+    xray_menu_tags || return 1
+    if [ "${#XRAY_MENU_TAGS[@]}" -eq 0 ]; then
+        echo -e "${RED}[错误] 没有 Xray 节点。${PLAIN}"; return 1
+    fi
+    for i in "${!XRAY_MENU_TAGS[@]}"; do echo -e " $((i + 1))) ${CYAN}${XRAY_MENU_TAGS[$i]}${PLAIN}"; done
+    echo -e " 0) 返回\n"
+    while true; do
+        ask "请选择 [0-${#XRAY_MENU_TAGS[@]}]: " idx
+        if [ -z "$idx" ] || [ "$idx" = 0 ]; then return 1; fi
+        if [[ "$idx" =~ ^[1-9][0-9]*$ ]] && [ "$idx" -le "${#XRAY_MENU_TAGS[@]}" ]; then
+            XRAY_MENU_TAG="${XRAY_MENU_TAGS[$((idx - 1))]}"; return 0
+        fi
+        echo -e "${RED}[错误] 输入错误，请重新选择！${PLAIN}"
+    done
+}
+
+xray_menu_add() {
+    local v
+    ui_clear
+    echo -e "添加节点: VLESS + XHTTP + Reality（Xray 内核，需客户端支持 XHTTP）\n直接回车使用方括号内的默认值。\n"
+    ask "监听端口 [留空随机]: " v
+    if [ -n "$v" ]; then
+        [[ "$v" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$v" -le 65535 ] || { echo -e "${RED}[错误] 端口必须为 1-65535。${PLAIN}"; return 1; }
+        CLI_PORT="$v"
+    else CLI_PORT=""; fi
+    ask "节点名称 [留空自动]: " v
+    if [ -n "$v" ]; then
+        [[ "$v" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo -e "${RED}[错误] 名称只能含字母、数字、. _ -。${PLAIN}"; return 1; }
+        CLI_TAG="$v"
+    else CLI_TAG=""; fi
+    ask "XHTTP 模式 auto/packet-up/stream-up/stream-one [auto]: " v; v="${v:-auto}"
+    case "$v" in auto|packet-up|stream-up|stream-one) CLI_XHTTP_MODE="$v" ;; *) echo -e "${RED}[错误] 模式无效。${PLAIN}"; return 1 ;; esac
+    ask "XHTTP 路径 [留空随机]: " v
+    if [ -n "$v" ]; then
+        [[ "$v" =~ ^/[A-Za-z0-9._~/-]{0,126}$ ]] || { echo -e "${RED}[错误] 路径须以 / 开头，且只含字母、数字、. _ ~ / -。${PLAIN}"; return 1; }
+        CLI_XHTTP_PATH="$v"
+    else CLI_XHTTP_PATH=""; fi
+    ask "Padding 字节 N、MIN-MAX 或 off [100-1000]: " v; v="${v:-100-1000}"
+    if [ "$v" != off ]; then
+        [[ "$v" =~ ^([0-9]{1,5})(-([0-9]{1,5}))?$ ]] || { echo -e "${RED}[错误] Padding 格式无效。${PLAIN}"; return 1; }
+        [ -z "${BASH_REMATCH[3]}" ] || [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[3]}" ] || { echo -e "${RED}[错误] Padding 最小值不能大于最大值。${PLAIN}"; return 1; }
+    fi
+    CLI_PADDING="$v"
+    ask "VLESS Encryption none/native/xorpub/random [native]: " v; v="${v:-native}"
+    case "$v" in none|native|xorpub|random) CLI_ENC_MODE="$v" ;; *) echo -e "${RED}[错误] Encryption 无效。${PLAIN}"; return 1 ;; esac
+    CLI_ENC_AUTH=x25519
+    if [ "$CLI_ENC_MODE" != none ]; then
+        ask "Encryption 认证 x25519/mlkem768（后者链接很长）[x25519]: " v; v="${v:-x25519}"
+        case "$v" in x25519|mlkem768) CLI_ENC_AUTH="$v" ;; *) echo -e "${RED}[错误] 认证方式无效。${PLAIN}"; return 1 ;; esac
+    fi
+    menu_action xray-add
+}
+
+xray_menu_links() {
+    local ip="" tag
+    ui_clear
+    echo -e "选择: 查看 Xray 节点链接\n"
+    xray_menu_select || return 0
+    tag="$XRAY_MENU_TAG"
+    IP_LOOKUP_SKIPPED=0
+    get_ip || :
+    ip="$GLOBAL_IP"
+    if [ "$IP_LOOKUP_SKIPPED" = 1 ] || [ -z "$ip" ]; then
+        printf '[提示] 未取得公网地址，请稍后重试，或在命令行用 onebox links --address 指定。\n'; return 0
+    fi
+    echo -e "\n-------------- ${YELLOW}${tag}${PLAIN} -------------"
+    build_xray_share_url "$tag" "$ip"
+}
+
+xray_menu_delete() {
+    local confirmed
+    ui_clear
+    echo -e "选择: 删除 Xray 节点\n"
+    xray_menu_select || return 0
+    ask "确认删除节点 $XRAY_MENU_TAG？(y/n) [默认: n]: " confirmed
+    case "$confirmed" in y|Y) menu_action xray-delete "$XRAY_MENU_TAG" ;; esac
+}
+
+xray_menu_service() {
+    local action="$1" count
+    case "$action" in
+        stop) stop_managed_service "$XRAY_SERVICE" || return 1; echo -e "${GREEN}[完成] 已停止${PLAIN}"; return 0 ;;
+        start|restart) ;;
+        *) return 2 ;;
+    esac
+    xray_ok || { echo -e "${RED}[错误] 尚未安装 Xray，请先添加节点。${PLAIN}" >&2; return 1; }
+    [ -r "$XRAY_CONFIG_FILE" ] && count=$(jq -r '.inbounds | length' "$XRAY_CONFIG_FILE" 2>/dev/null) && [ "${count:-0}" -gt 0 ] ||
+        { echo -e "${RED}[错误] 没有 Xray 节点。${PLAIN}" >&2; return 1; }
+    if [ "$action" = start ] && [ "$(managed_service_state "$XRAY_SERVICE")" = active ]; then
+        echo -e "${GREEN}[完成] 服务已运行，无需重复启动。${PLAIN}"; return 0
+    fi
+    if restart_xray_service; then echo -e "${GREEN}[完成] 已启动${PLAIN}"
+    else echo -e "${RED}[错误] Xray 启动失败，请检查配置。${PLAIN}" >&2; return 1; fi
+}
+
+xray_menu_update() {
+    local latest current
+    ensure_deps curl wget jq tar gzip sha256sum unzip ss || return 1
+    echo -e "${CYAN}[信息] 正在检查 Xray 更新，请稍候...${PLAIN}"
+    latest=$(get_latest_xray_version) || latest=""
+    [ -n "$latest" ] || { echo -e "${RED}[错误] 获取最新版本失败，请检查网络后重试。${PLAIN}" >&2; return 1; }
+    current=$(xray_current_version 2>/dev/null) || current=""
+    if [ -n "$current" ] && [ "$current" = "$latest" ]; then
+        echo -e "${GREEN}[完成] 当前 Xray 已是最新版本 v${latest}。${PLAIN}"; return 0
+    fi
+    printf '即将安装 Xray v%s（当前: %s）。\n' "$latest" "${current:-未安装}"
+    install_xray "$latest" || return 1
+    init_xray_config
+}
+
+xray_manage() {
+    local x_idx
+    while true; do
+        ui_clear
+        echo -e "选择: Xray 节点（VLESS + XHTTP + Reality）\n"
+        if xray_ok; then echo -e "xray $(xray_current_version): $(managed_service_state "$XRAY_SERVICE")\n"
+        else echo -e "xray: 未安装（添加节点时自动安装）\n"; fi
+        echo -e " 1) 添加节点"
+        echo -e " 2) 节点列表"
+        echo -e " 3) 查看链接"
+        echo -e " 4) 删除节点"
+        echo -e " 5) 启动"
+        echo -e " 6) 停止"
+        echo -e " 7) 重启"
+        echo -e " 8) 更新 Xray 内核"
+        echo -e " 9) 体检与最近日志"
+        echo -e " 0) 返回\n"
+        ask "请选择 [0-9]: " x_idx
+        case "$x_idx" in
+            1) xray_menu_add; pause ;;
+            2) ui_clear; xray_list || :; pause ;;
+            3) xray_menu_links; pause ;;
+            4) xray_menu_delete; pause ;;
+            5) menu_action xray-service start; pause ;;
+            6) menu_action xray-service stop; pause ;;
+            7) menu_action xray-service restart; pause ;;
+            8) menu_action xray-update; pause ;;
+            9) ui_clear; cli_doctor_xray || :; echo; CLI_CORE=xray CLI_LOG_SOURCE=service CLI_LINES=20 CLI_TAG="" cli_logs || :; pause ;;
+            0) return ;;
+            *) echo -e "${RED}[错误] 输入错误!${PLAIN}"; sleep 1 ;;
+        esac
+    done
+}
+
 menu() {
     local choice="" un_rc
 
@@ -5310,7 +5462,13 @@ menu() {
         echo -e "------------- onebox 管理脚本 -------------"
         printf '%s\n' '仅供学习与技术研究，请遵守适用法律法规，在获得授权的环境中使用。'
         printf 'OneBox %s | Linux %s | 包管理: %s | 服务管理: %s\n' "$ONEBOX_SCRIPT_VERSION" "$ARCH" "$PACKAGE_MANAGER" "$SERVICE_MANAGER"
-        echo -e "sing-box ${VER_SHOW}: ${ST_COLOR}${SB_STATUS}${PLAIN}\n"
+        echo -e "sing-box ${VER_SHOW}: ${ST_COLOR}${SB_STATUS}${PLAIN}"
+        if xray_ok; then
+            XR_STATUS=$(managed_service_state "$XRAY_SERVICE")
+            [ "$XR_STATUS" = active ] && XR_COLOR=$GREEN || XR_COLOR=$RED
+            echo -e "xray $(xray_current_version): ${XR_COLOR}${XR_STATUS}${PLAIN}"
+        fi
+        echo
         echo -e " 1) 添加节点"
         echo -e " 2) 更改节点"
         echo -e " 3) 删除节点"
@@ -5320,8 +5478,9 @@ menu() {
         echo -e " 7) 更新"
         echo -e " 8) 其他"
         echo -e " 9) 卸载"
+        echo -e " x) Xray 节点 (XHTTP + Reality)"
         echo -e " 0) 退出\n"
-        ask "请选择 [0-9]: " choice
+        ask "请选择 [0-9/x]: " choice
 
         case "$choice" in
             1) menu_add_node ;;
@@ -5332,6 +5491,7 @@ menu() {
             6) run_manage ;;
             7) update_manage ;;
             8) other_manage ;;
+            x|X) xray_manage ;;
             9)
                 confirm_uninstall || continue
                 un_rc=0
@@ -6540,7 +6700,7 @@ kns_generate_xray_node() {
 }
 
 kns_discover_xray() {
-    local registered='[]' file
+    local registered='[]' file port pub_var enc_var public_key_ports='' separator=''
     local -a manifests=()
     if [ -d "$KNS_INSTANCES_DIR" ] && [ ! -L "$KNS_INSTANCES_DIR" ]; then
         for file in "$KNS_INSTANCES_DIR"/*.json; do
@@ -6549,13 +6709,35 @@ kns_discover_xray() {
         done
     fi
     if [ "${#manifests[@]}" -gt 0 ]; then registered=$(jq -s '[.[] | .tag? | strings] | unique' "${manifests[@]}") || return 1; fi
-    jq -c --argjson registered "$registered" '
+    load_secrets || return 1
+    while IFS= read -r port; do
+        [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+        pub_var="XRAY_PUB_${port}"; enc_var="XRAY_ENC_${port}"
+        [ -n "${!pub_var:-}" ] && [ -n "${!enc_var:-}" ] || continue
+        public_key_ports+="${separator}${port}"; separator=,
+    done < <(jq -r '.inbounds[]? | .port // empty' "$XRAY_CONFIG_FILE")
+    jq -c --argjson registered "$registered" --argjson keyPorts "[${public_key_ports}]" '
+      def uuid: test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
       [.inbounds[]? | select((.tag? | type) == "string" and .tag != "") | . as $i | ($i.streamSettings // {}) as $s |
        (($registered | index($i.tag)) != null) as $managed |
+       ($i.listen // "::") as $addr |
        (if $i.protocol == "vless" and $s.network == "xhttp" and $s.security == "reality" then "vless-xhttp" else ($i.protocol // "unknown") end) as $proto |
-       {tag:$i.tag,protocol:$proto,listen:{port:(if ($i.port | type) == "number" then $i.port else 0 end),address:($i.listen // "::"),transport:"tcp"},
-        managed:$managed,importable:false,options:{security:($s.security // ""),sni:($s.realitySettings.serverNames[0] // "")},
-        reason:(if $managed then "already_managed" else "unsupported_runtime" end)}]' "$XRAY_CONFIG_FILE"
+       (($i.settings.clients // []) | length) as $users |
+       ($proto == "vless-xhttp" and $users == 1 and (($i.settings.clients[0].id // "") | uuid) and
+        (($s.realitySettings.shortIds[0] // "") | length) > 0 and (($s.realitySettings.serverNames[0] // "") | length) > 0 and
+        (($s.xhttpSettings.path // "") | test("^/[A-Za-z0-9._~/-]{0,126}$")) and
+        (["auto","packet-up","stream-up","stream-one"] | index($s.xhttpSettings.mode // "auto")) != null and
+        (($i.settings.decryption // "") | length) > 0 and (($keyPorts | index($i.port)) != null)) as $shape |
+       {tag:$i.tag,protocol:$proto,listen:{port:(if ($i.port | type) == "number" then $i.port else 0 end),address:$addr,transport:"tcp"},
+        managed:$managed,
+        importable:($shape and ($managed | not) and ($i.tag | test("^[A-Za-z0-9._:-]{1,128}$")) and (["::","0.0.0.0"] | index($addr)) != null),
+        options:{security:($s.security // ""),sni:($s.realitySettings.serverNames[0] // "")},
+        reason:(if $managed then "already_managed"
+                elif $proto != "vless-xhttp" then "unsupported_protocol"
+                elif (["::","0.0.0.0"] | index($addr)) == null then "unsupported_listen_address"
+                elif ($i.tag | test("^[A-Za-z0-9._:-]{1,128}$") | not) then "invalid_tag"
+                elif $users > 1 then "multiple_users"
+                elif $shape then "" else "unsupported_or_incomplete_config" end)}]' "$XRAY_CONFIG_FILE"
 }
 
 kns_discover() {
@@ -7157,7 +7339,7 @@ kns_require_no_hopping() {
 kns_claim_legacy_from_manifest() {
     local tag legacy inbound matches_request port transport
     tag=$(jq -er '.tag | strings' "$KNS_INSTANCE_FILE") || { kns_emit_error invalid_state '接管实例登记文件无效。'; return 1; }
-    kns_require_no_hopping "$tag" "$KNS_LEGACY_TAG" || return 1
+    [ "$KNS_ENGINE" = xray ] || kns_require_no_hopping "$tag" "$KNS_LEGACY_TAG" || return 1
     legacy=$(jq -er '.client.legacyTag | strings' "$KNS_INSTANCE_FILE") || { kns_emit_error invalid_state '接管实例缺少原始节点标识。'; return 1; }
     [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] && [ "$legacy" = "$KNS_LEGACY_TAG" ] && [ "$(jq -r '.machineUuid' "$KNS_INSTANCE_FILE")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict '该 KNS 实例与接管请求不匹配。'; return 1; }
     matches_request=$(jq -e --arg id "$KNS_INSTANCE_ID" --arg protocol "$KNS_PROTOCOL" --argjson port "$KNS_LISTEN_PORT" --arg address "$KNS_LISTEN_ADDR" --arg transport "$KNS_NETWORK" --arg security "$KNS_SECURITY" --arg sni "$KNS_SNI" --arg method "$KNS_METHOD" '
@@ -7167,7 +7349,7 @@ kns_claim_legacy_from_manifest() {
        else .client.tls.sni == $sni end)
     ' "$KNS_INSTANCE_FILE" 2>/dev/null) || { kns_emit_error instance_conflict '重复接管请求与已登记节点参数不匹配。'; return 1; }
     inbound=$(jq -c '.inbound' "$KNS_INSTANCE_FILE") || return 1
-    jq -e --arg tag "$tag" --argjson expected "$inbound" '.inbounds[]? | select(.tag == $tag) | . == $expected' "$CONFIG_FILE" >/dev/null 2>&1 || { kns_emit_error instance_conflict '接管实例清单与当前 OneBox 配置不匹配。'; return 1; }
+    jq -e --arg tag "$tag" --argjson expected "$inbound" '.inbounds[]? | select(.tag == $tag) | . == $expected' "$KNS_CFG" >/dev/null 2>&1 || { kns_emit_error instance_conflict '接管实例清单与当前 OneBox 配置不匹配。'; return 1; }
     KNS_CLIENT=$(jq -c '.client' "$KNS_INSTANCE_FILE") || return 1
     KNS_CLIENT_PROTOCOL=$(jq -r '.protocol' "$KNS_INSTANCE_FILE") || return 1
     kns_callback || { kns_emit_error callback_failed '接管结果回调失败；现有 KNS 配置未修改。'; return 1; }
@@ -7210,7 +7392,90 @@ kns_claim_legacy_config() {
     kns_emit_result claim "$KNS_INSTANCE_ID" true true installed L0
 }
 
+kns_import_xray_legacy() {
+    local matches inbound port uuid flow sid sni pub enc dec path mode pad pub_var enc_var xtype
+    [ -n "$KNS_LEGACY_TAG" ] || { kns_emit_error invalid_request '旧节点操作必须指定 tag。'; return 1; }
+    if [ "$KNS_COMMAND" = claim ] && [ -f "$KNS_INSTANCE_FILE" ] && [ ! -L "$KNS_INSTANCE_FILE" ]; then
+        kns_claim_legacy_from_manifest; return $?
+    fi
+    [ -r "$XRAY_CONFIG_FILE" ] && jq -e 'type == "object" and (.inbounds | type == "array")' "$XRAY_CONFIG_FILE" >/dev/null 2>&1 ||
+        { kns_emit_error onebox_not_installed 'Xray 配置不存在或不可读。'; return 1; }
+    # A node that already belongs to a KNS instance must never be claimed again (it would be renamed).
+    if [ -d "$KNS_INSTANCES_DIR" ] && [ ! -L "$KNS_INSTANCES_DIR" ] && compgen -G "$KNS_INSTANCES_DIR/*.json" >/dev/null &&
+       jq -es --arg tag "$KNS_LEGACY_TAG" 'any(.[]; .tag == $tag)' "$KNS_INSTANCES_DIR"/*.json 2>/dev/null | grep -qx true; then
+        kns_emit_error instance_conflict '该节点已由 KNS 实例管理，不能再次接管。'; return 1
+    fi
+    load_secrets || { kns_emit_error secrets_unreadable '无法读取 OneBox 本地密钥文件。'; return 1; }
+    matches=$(jq -c --arg tag "$KNS_LEGACY_TAG" '[.inbounds[]? | select(.tag == $tag)]' "$XRAY_CONFIG_FILE") || return 1
+    [ "$(jq 'length' <<< "$matches")" = 1 ] || { kns_emit_error legacy_node_not_found '指定旧节点不存在或 tag 重复，未导入。'; return 1; }
+    inbound=$(jq -c '.[0]' <<< "$matches") || return 1
+    jq -e '.protocol == "vless" and .streamSettings.network == "xhttp" and .streamSettings.security == "reality"' <<< "$inbound" >/dev/null ||
+        { kns_emit_error unsupported_legacy_node '仅支持导入 VLESS + XHTTP + Reality 的 Xray 节点。'; return 1; }
+    [ "$(jq -r '(.settings.clients // []) | length' <<< "$inbound")" = 1 ] ||
+        { kns_emit_error unsupported_legacy_node '只支持导入包含一个用户的历史节点。'; return 1; }
+    port=$(jq -r '.port // 0' <<< "$inbound")
+    uuid=$(jq -r '.settings.clients[0].id // ""' <<< "$inbound")
+    flow=$(jq -r '.settings.clients[0].flow // ""' <<< "$inbound")
+    sid=$(jq -r '.streamSettings.realitySettings.shortIds[0] // ""' <<< "$inbound")
+    sni=$(jq -r '.streamSettings.realitySettings.serverNames[0] // ""' <<< "$inbound")
+    dec=$(jq -r '.settings.decryption // ""' <<< "$inbound")
+    path=$(jq -r '.streamSettings.xhttpSettings.path // ""' <<< "$inbound")
+    mode=$(jq -r '.streamSettings.xhttpSettings.mode // "auto"' <<< "$inbound")
+    pad=$(jq -r '.streamSettings.xhttpSettings.xPaddingBytes // ""' <<< "$inbound")
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { kns_emit_error invalid_legacy_node '历史节点监听端口无效。'; return 1; }
+    [[ "$uuid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { kns_emit_error invalid_legacy_node '历史 VLESS UUID 无效。'; return 1; }
+    [ -n "$sid" ] && valid_host "$sni" || { kns_emit_error invalid_legacy_node '历史 Reality Short ID 或 SNI 无效。'; return 1; }
+    [ -n "$dec" ] || { kns_emit_error invalid_legacy_node '历史节点缺少 decryption 设置。'; return 1; }
+    [[ "$path" =~ ^/[A-Za-z0-9._~/-]{0,126}$ ]] || { kns_emit_error invalid_legacy_node '历史 XHTTP 路径无效。'; return 1; }
+    case "$mode" in auto|packet-up|stream-up|stream-one) ;; *) kns_emit_error invalid_legacy_node '历史 XHTTP 模式无效。'; return 1 ;; esac
+    pub_var="XRAY_PUB_${port}"; enc_var="XRAY_ENC_${port}"; pub=${!pub_var:-}; enc=${!enc_var:-}
+    [ -n "$pub" ] && [ -n "$enc" ] || { kns_emit_error invalid_legacy_node '历史 Reality 公钥或客户端 encryption 未保存在 OneBox secrets 文件。'; return 1; }
+    if [ "$dec" = none ]; then [ "$enc" = none ] || { kns_emit_error invalid_legacy_node 'decryption 与已保存的 encryption 不一致。'; return 1; }
+    else [[ "$dec" == mlkem768x25519plus.* && "$enc" == mlkem768x25519plus.* ]] || { kns_emit_error invalid_legacy_node 'decryption 与已保存的 encryption 不一致。'; return 1; }; fi
+    [ "$KNS_PROTOCOL" = vless-xhttp ] && [ "$KNS_LISTEN_PORT" = "$port" ] && [ "$KNS_NETWORK" = tcp ] && [ "$KNS_SECURITY" = reality ] && [ "$KNS_SNI" = "$sni" ] ||
+        { kns_emit_error legacy_node_changed '节点配置与最近一次发现结果不一致，请重新扫描。'; return 1; }
+    KNS_CLIENT=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg tag "$KNS_LEGACY_TAG" --arg uuid "$uuid" --arg flow "$flow" --arg sni "$sni" --arg pub "$pub" --arg sid "$sid" \
+        --arg path "$path" --arg mode "$mode" --arg pad "$pad" --arg enc "$enc" --argjson port "$port" '
+        {id:$id,legacyTag:$tag,protocol:"vless-xhttp",listen:{port:$port,transport:"tcp"},
+         tls:{security:"reality",sni:$sni,publicKey:$pub,shortId:$sid},
+         credential:({type:"uuid",value:$uuid} + (if $flow != "" then {flow:$flow} else {} end)),
+         transport:({type:"xhttp",path:$path,mode:$mode} + (if $pad != "" then {xPaddingBytes:$pad} else {} end)),
+         encryption:$enc,
+         resources:[{type:"legacyConfigFragment",id:$tag,owned:false,shared:true}]}') || return 1
+    KNS_CLIENT_PROTOCOL=vless-xhttp
+    if [ "$KNS_COMMAND" = claim ]; then kns_claim_xray_config "$inbound"; return $?; fi
+    kns_callback || { kns_emit_error callback_failed '历史节点导入回调失败；Xray 配置未修改。'; return 1; }
+    printf 'KNS_IMPORT={"schema":1,"legacyTag":%s,"imported":true,"configChanged":false}\n' "$(jq -Rn --arg tag "$KNS_LEGACY_TAG" '$tag')"
+}
+
+kns_claim_xray_config() {
+    local source_inbound="$1" inbound_json listen_json request_hash manifest tmp port address
+    local legacy_tag="$KNS_LEGACY_TAG" tag="kns-${KNS_INSTANCE_ID}"
+    [ "$legacy_tag" != "$tag" ] || { kns_emit_error instance_conflict '旧节点 tag 与新的 KNS tag 冲突。'; return 1; }
+    [ ! -e "$KNS_INSTANCE_FILE" ] && [ ! -L "$KNS_INSTANCE_FILE" ] || { kns_emit_error instance_conflict 'KNS 实例清单已存在，不能再次接管。'; return 1; }
+    ! xray_has_tag "$tag" || { kns_emit_error instance_conflict '目标 KNS tag 已存在，未修改配置。'; return 1; }
+    inbound_json=$(jq -c --arg tag "$tag" '.tag = $tag' <<< "$source_inbound") || return 1
+    KNS_CLIENT=$(jq -c --arg tag "$tag" '.tag=$tag | .resources=[{type:"oneboxInbound",id:$tag,owned:true,shared:false}]' <<< "$KNS_CLIENT") || return 1
+    port=$(jq -r '.port' <<< "$inbound_json"); address=$(jq -r '.listen // "::"' <<< "$inbound_json")
+    listen_json=$(jq -cn --arg host "$address" --argjson port "$port" '{host:$host,port:$port,transport:"tcp"}') || return 1
+    request_hash=$(jq -cS '{machineUuid,runtime,instance}' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算接管请求摘要。'; return 1; }
+    kns_tx_begin || { kns_emit_error transaction_failed '无法创建接管事务备份；Xray 配置未修改。'; return 1; }
+    kns_cfg_apply '.inbounds = ([.inbounds[]? | select(.tag != $old and .tag != $tag)] + [$inbound])' --arg old "$legacy_tag" --arg tag "$tag" --argjson inbound "$inbound_json" ||
+        { kns_restore; kns_emit_error config_invalid '迁移旧节点配置失败，已尝试回滚。'; return 1; }
+    kns_reload || { kns_restore; kns_emit_error service_reload_failed '接管后配置校验或服务重载失败，已尝试回滚。'; return 1; }
+    mkdir -p "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" "$KNS_CERTS_DIR" || { kns_restore; kns_emit_error state_write_failed '无法创建接管实例目录。'; return 1; }
+    manifest=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg protocol "$KNS_CLIENT_PROTOCOL" --arg tag "$tag" --arg hash "$request_hash" --arg key "$KNS_IDEMPOTENCY_KEY" --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson listen "$listen_json" --argjson inbound "$inbound_json" --argjson client "$KNS_CLIENT" \
+        '{schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:$protocol,tag:$tag,requestHash:$hash,idempotencyKey:$key,lastAction:"claim",listen:$listen,inbound:$inbound,client:$client,enabled:true,updatedAt:$timestamp}') || { kns_restore; kns_emit_error state_write_failed '无法生成接管实例清单。'; return 1; }
+    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { kns_restore; kns_emit_error state_write_failed '无法写入接管实例清单。'; return 1; }
+    if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$KNS_INSTANCE_FILE"; then rm -f "$tmp"; kns_restore; kns_emit_error state_write_failed '无法原子提交接管实例清单。'; return 1; fi
+    if ! kns_callback; then kns_restore; kns_emit_error callback_failed '接管结果回调失败；配置与实例清单已尝试回滚。'; return 1; fi
+    kns_commit_after_callback
+    kns_open_instance_firewall "$port" tcp || printf '[警告] 接管已完成，但无法确认监听端口 %s/tcp 的防火墙规则。\n' "$port" >&2
+    kns_emit_result claim "$KNS_INSTANCE_ID" true true installed L0
+}
+
 kns_import_legacy() {
+    if [ "$KNS_ENGINE" = xray ]; then kns_import_xray_legacy; return $?; fi
     local matches inbound type port transport security sni cert_path method uuid password flow short_id public_key allow_insecure=false
     local pub_var user_count
     [ -n "$KNS_LEGACY_TAG" ] || { kns_emit_error invalid_request '旧节点操作必须指定 tag。'; return 1; }
@@ -7583,14 +7848,15 @@ kns_dispatch() {
       import)
         command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || { kns_emit_error missing_dependency '旧节点导入需要 jq 和 curl；未安装依赖，也未修改 OneBox 配置。'; return 1; }
         kns_request_validate || return 1
-        [ "$KNS_ENGINE" != xray ] || { kns_emit_error unsupported_protocol 'Xray 节点暂不支持导入。'; return 1; }
-        require_config readonly || { kns_emit_error onebox_not_installed 'OneBox 配置不存在或不可读。'; return 1; }
+        if [ "$KNS_ENGINE" = xray ]; then ensure_deps jq || { kns_emit_error missing_dependency '导入需要 jq。'; return 1; }
+        else require_config readonly || { kns_emit_error onebox_not_installed 'OneBox 配置不存在或不可读。'; return 1; }; fi
         kns_import_legacy ;;
       claim)
         ensure_deps jq curl sha256sum || { kns_emit_error missing_dependency '接管旧节点需要 jq、curl 和 sha256sum。'; return 1; }
         kns_request_validate || return 1
-        [ "$KNS_ENGINE" != xray ] || { kns_emit_error unsupported_protocol 'Xray 节点暂不支持接管。'; return 1; }
-        require_config || { kns_emit_error onebox_not_installed 'OneBox 配置不存在。'; return 1; }
+        if [ "$KNS_ENGINE" = xray ]; then
+            [ -r "$XRAY_CONFIG_FILE" ] || { kns_emit_error onebox_not_installed 'Xray 配置不存在。'; return 1; }
+        else require_config || { kns_emit_error onebox_not_installed 'OneBox 配置不存在。'; return 1; }; fi
         kns_import_legacy ;;
       enable|disable)
         ensure_deps jq curl || { kns_emit_error missing_dependency 'OneBox 需要 jq 和 curl。'; return 1; }
@@ -7798,6 +8064,21 @@ menu_action_dispatch() {
             CLI_STRATEGY="$2"
             require_config && cli_outbound ;;
         uninstall) uninstall_all confirmed ;;
+        xray-add)
+            ensure_deps curl wget jq tar gzip openssl ss sha256sum base64 flock unzip || return 1
+            mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || return 1
+            if ! xray_ok; then cli_update_xray || return 1; fi
+            init_xray_config || return 1
+            if [ ! -x /usr/local/bin/onebox ]; then
+                prepare_script_path "${BASH_SOURCE[0]}" && fetch_script "$ONEBOX_SELF" || return 1
+            fi
+            add_xray_node ;;
+        xray-delete)
+            ensure_deps jq || return 1
+            xray_has_tag "$2" || { printf '[错误] 未找到 Xray 节点：%s\n' "$2" >&2; return 1; }
+            del_xray_node "$2" ;;
+        xray-service) ensure_deps jq ss || return 1; xray_menu_service "$2" ;;
+        xray-update) xray_menu_update ;;
         *) return 2 ;;
     esac
 }

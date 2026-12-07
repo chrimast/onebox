@@ -2,6 +2,12 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.15] - 2026-12-07
+
+- Add an interactive Xray menu (`x` in the main menu): add a VLESS + XHTTP + Reality node with prompted mode, path, padding and VLESS Encryption, list and show links, delete, start/stop/restart, update the Xray core, and run the Xray health check with recent logs.
+- KNS adapter: Xray VLESS + XHTTP + Reality nodes can now be imported (read-only) and claimed. Claiming renames the inbound to `kns-<id>`, keeps the UUID, Reality keys, path and encryption, and rolls back the configuration and the instance record when the reload or the callback fails. Multi-user nodes, other transports and nodes without saved keys are reported as not importable, and a node already owned by a KNS instance cannot be claimed again.
+- Discovery reports why an Xray node is not importable.
+
 ## [1.0.14] - 2026-12-07
 
 - `onebox doctor` now checks the optional Xray runtime: binary, `xray.json`, `xray run -test`, service state and listening ports. A host with only Xray no longer reports the missing sing-box as a fault.
