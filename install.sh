@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.18"
+ONEBOX_SCRIPT_VERSION="1.0.19"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -6867,7 +6867,7 @@ kns_discover_singbox() {
        ($hops | has($inbound.tag)) as $hopping |
        (if $type == "vless" then ($security == "reality" and ($users|length) == 1 and (($users[0].uuid // "")|test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) and (($inbound.tls.reality.short_id[0] // "")|length) > 0 and (($inbound.listen_port // 0) > 0) and (($publicKeyPorts | index($port)) != null))
         elif $type == "shadowsocks" then ((["aes-128-gcm","aes-256-gcm","chacha20-ietf-poly1305","2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm","2022-blake3-chacha20-poly1305"] | index($inbound.method // "")) != null and (($inbound.password // "")|length) > 0 and $transport == "tcp+udp" and ($port > 0))
-        elif $type == "hysteria2" or $type == "anytls" then (($users|length) == 1 and (($users[0].password // "")|length) > 0 and ($port > 0))
+        elif $type == "hysteria2" or $type == "anytls" then (($users|length) == 1 and (($users[0].password // "")|length) > 0 and ($port > 0) and ($inbound.tls.reality.enabled? != true))
         elif $type == "tuic" then (($users|length) == 1 and (($users[0].uuid // "")|test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) and (($users[0].password // "")|length) > 0 and ($port > 0))
         else false end) as $credentialShape |
        (($inbound.listen // "::") as $listenAddr |
@@ -7142,17 +7142,17 @@ kns_request_validate() {
     case "$KNS_PROTOCOL:$KNS_SECURITY:$KNS_NETWORK" in
       vless:reality:tcp|vless-xhttp:reality:tcp) ;;
       hysteria2::udp) ;;
-      tuic::udp|anytls::tcp|trojan::tcp|vmess::tcp|shadowsocks::tcp+udp) ;;
+      tuic::udp|anytls::tcp|anytls:reality:tcp|trojan::tcp|vmess::tcp|shadowsocks::tcp+udp) ;;
       *) kns_emit_error unsupported_protocol '协议、传输类型不受支持或不匹配。'; return 1 ;;
     esac
     case "$KNS_PROTOCOL" in vless|vless-xhttp|hysteria2|tuic|anytls|shadowsocks|trojan|vmess) ;; *) kns_emit_error unsupported_protocol '不支持该协议。'; return 1 ;; esac
-    case "$KNS_PROTOCOL" in
-      vless|vless-xhttp)
+    case "$KNS_PROTOCOL:$KNS_SECURITY" in
+      vless:*|vless-xhttp:*|anytls:reality)
         if [ -z "$KNS_SNI" ]; then
             resolve_reality_sni KNS_SNI || { kns_emit_error sni_selection_failed 'OneBox 无法自动优选 Reality SNI。'; return 1; }
         fi
         valid_host "$KNS_SNI" || { kns_emit_error invalid_request 'Reality SNI 必须是有效域名。'; return 1; } ;;
-      hysteria2|tuic|anytls|trojan|vmess)
+      hysteria2:*|tuic:*|anytls:*|trojan:*|vmess:*)
         valid_host "$KNS_SNI" || { kns_emit_error invalid_request '该协议需要有效的 TLS SNI 域名。'; return 1; } ;;
     esac
     if [ "$KNS_PROTOCOL" = shadowsocks ]; then
@@ -7209,7 +7209,8 @@ kns_request_validate() {
 }
 
 kns_prepare_certificate() {
-    case "$KNS_PROTOCOL" in vless|shadowsocks) KNS_CERT_SECURE=true; return 0 ;; esac
+    KNS_CERT=""; KNS_KEY=""
+    case "$KNS_PROTOCOL:$KNS_SECURITY" in vless:*|shadowsocks:*|anytls:reality) KNS_CERT_SECURE=true; return 0 ;; esac
     command -v openssl >/dev/null 2>&1 || return 1
     if [ -s "$CERT_DIR/real.cer" ] && [ -s "$CERT_DIR/real.key" ] &&
        [ ! -L "$CERT_DIR/real.cer" ] && [ ! -L "$CERT_DIR/real.key" ] &&
@@ -7242,6 +7243,27 @@ kns_previous_value() {
     [ -f "$KNS_INSTANCE_FILE" ] && [ ! -L "$KNS_INSTANCE_FILE" ] || return 1
     [ "$(jq -r '.protocol // empty' "$KNS_INSTANCE_FILE" 2>/dev/null)" = "$protocol" ] || return 1
     jq -er "$expression | strings | select(length > 0)" "$KNS_INSTANCE_FILE" 2>/dev/null
+}
+
+kns_anytls_reality_material() {
+    local password="$1" keys private_key public_key short_id
+    private_key=$(kns_previous_value anytls '.inbound.tls.reality.private_key' || :)
+    public_key=$(kns_previous_value anytls '.client.tls.publicKey' || :)
+    short_id=$(kns_previous_value anytls '.client.tls.shortId' || :)
+    if [ -z "$private_key" ] || [ -z "$public_key" ] || [ -z "$short_id" ]; then
+        keys=$(/usr/local/lib/onebox/sing-box generate reality-keypair 2>/dev/null) || return 1
+        private_key=$(printf '%s\n' "$keys" | awk -F': ' '$1=="PrivateKey" {print $2}')
+        public_key=$(printf '%s\n' "$keys" | awk -F': ' '$1=="PublicKey" {print $2}')
+        short_id=$(/usr/local/lib/onebox/sing-box generate rand --hex 4 2>/dev/null) || return 1
+    fi
+    [ -n "$private_key" ] && [ -n "$public_key" ] && [ -n "$short_id" ] || return 1
+    # The camouflage site negotiates ALPN; only a value the caller asked for is written.
+    KNS_ALPN_EFFECTIVE="${KNS_ALPN_JSON:-[]}"
+    KNS_INBOUND=$(jq -cn --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --arg pass "$password" --arg sni "$KNS_SNI" --arg pk "$private_key" --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" --arg hs "$KNS_HANDSHAKE_SERVER" --argjson hp "$KNS_HANDSHAKE_PORT" --argjson p "$KNS_LISTEN_PORT" '
+        {type:"anytls",tag:$tag,listen:$addr,listen_port:$p,users:[{password:$pass}],
+         tls:({enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:(if $hs == "" then $sni else $hs end),server_port:$hp},private_key:$pk,short_id:[$sid]}}
+              + (if ($alpn|length) > 0 then {alpn:$alpn} else {} end))}') || return 1
+    KNS_CLIENT=$(jq -cn --arg pass "$password" --arg sni "$KNS_SNI" --arg pub "$public_key" --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{password:$pass},tls:{enabled:true,security:"reality",server_name:$sni,public_key:$pub,short_id:$sid,alpn:$alpn}}') || return 1
 }
 
 kns_generate_node() {
@@ -7295,6 +7317,9 @@ kns_generate_node() {
           trojan) KNS_INBOUND=$(jq -cn --arg tag "$tag" --arg addr "$KNS_LISTEN_ADDR" --arg pass "$password" --arg cert "$KNS_CERT" --arg key "$KNS_KEY" --argjson p "$port" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{type:"trojan",tag:$tag,listen:$addr,listen_port:$p,users:[{name:"kns",password:$pass}],tls:{enabled:true,alpn:$alpn,certificate_path:$cert,key_path:$key}}') || return 1 ;;
           vmess) KNS_INBOUND=$(jq -cn --arg tag "$tag" --arg addr "$KNS_LISTEN_ADDR" --arg uuid "$uuid" --arg cert "$KNS_CERT" --arg key "$KNS_KEY" --argjson p "$port" --arg alter "$KNS_ALTER_ID" --arg vmesssec "$KNS_VMESS_SECURITY" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{type:"vmess",tag:$tag,listen:$addr,listen_port:$p,users:[{name:"kns",uuid:$uuid,alter_id:($alter|tonumber),security:$vmesssec}],tls:{enabled:true,alpn:$alpn,certificate_path:$cert,key_path:$key}}') || return 1 ;;
         esac
+        if [ "$KNS_PROTOCOL" = anytls ] && [ "$KNS_SECURITY" = reality ]; then
+            kns_anytls_reality_material "$password" || return 1
+        fi
         if [ "$KNS_PROTOCOL" = anytls ] && [ -n "$KNS_PADDING_SCHEME" ]; then
             KNS_INBOUND=$(jq -c --argjson scheme "$KNS_PADDING_SCHEME" '. + {padding_scheme:$scheme}' <<< "$KNS_INBOUND") || return 1
         fi
@@ -7302,6 +7327,8 @@ kns_generate_node() {
             KNS_CLIENT=$(jq -cn --arg uuid "$uuid" --arg sni "$KNS_SNI" --arg alter "$KNS_ALTER_ID" --arg vmesssec "$KNS_VMESS_SECURITY" --argjson insecure "$KNS_CLIENT_INSECURE" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{uuid:$uuid,alter_id:($alter|tonumber),security:$vmesssec},tls:{enabled:true,server_name:$sni,alpn:$alpn,allow_insecure:$insecure}}') || return 1
         elif [ "$KNS_PROTOCOL" = trojan ]; then
             KNS_CLIENT=$(jq -cn --arg pass "$password" --arg sni "$KNS_SNI" --argjson insecure "$KNS_CLIENT_INSECURE" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{password:$pass},tls:{enabled:true,server_name:$sni,alpn:$alpn,allow_insecure:$insecure}}') || return 1
+        elif [ "$KNS_PROTOCOL" = anytls ] && [ "$KNS_SECURITY" = reality ]; then
+            :   # client record already built by kns_anytls_reality_material
         else
             KNS_CLIENT=$(jq -cn --arg pass "$password" --arg sni "$KNS_SNI" --argjson insecure "$KNS_CLIENT_INSECURE" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{password:$pass},tls:{enabled:true,server_name:$sni,alpn:$alpn,allow_insecure:$insecure}}') || return 1
         fi

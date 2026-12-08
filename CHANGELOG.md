@@ -2,6 +2,10 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.19] - 2026-12-08
+
+- KNS adapter: AnyTLS accepts `security: "reality"`. No domain or certificate is needed: OneBox generates the Reality key pair and short ID (kept across reconfigure), picks a Reality SNI automatically when none is given, and writes a sing-box `anytls` inbound with `tls.reality`. `handshakeServer` and `handshakePort` work as for VLESS. Switching one instance between TLS and Reality removes the old self-signed certificate. Other protocols reject `security: "reality"`; discovery does not offer a Reality AnyTLS inbound for import.
+
 ## [1.0.18] - 2026-12-08
 
 - Reality SNI auto-selection: a candidate whose `/` answers with any 3xx redirect now fails the probe (the HTTP status is read from the HEAD response). At most 16 candidates are probed; when a region plus the global sites exceed 16, regional sites come first, then global ones. Custom `--sni-hosts` lists are limited to 16 entries (was 256).
