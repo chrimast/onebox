@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.16"
+ONEBOX_SCRIPT_VERSION="1.0.17"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -7069,7 +7069,7 @@ kns_request_validate() {
          ((.instance.listenAddress // "::") | type == "string" and length > 0 and length <= 45) and
          (.instance.transport as $transport | (["tcp","udp","tcp+udp"] | index($transport)) != null) and
          (if ($action == "import" or $action == "claim") then (.instance.legacyTag | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) else ((.instance | has("legacyTag")) | not) end) and
-         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode","xhttpPath","xhttpMode","paddingBytes","encryption","encryptionAuth"]) | length == 0))
+         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode","xhttpPath","xhttpMode","paddingBytes","encryption","encryptionAuth","paddingScheme","idleSessionCheckInterval","idleSessionTimeout","minIdleSession"]) | length == 0))
        end) and
       (.report | type == "object" and ((keys - ["callback","oneTimeToken"]) | length == 0)) and
       (.report.callback | type == "string" and test("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/-]*$")) and
@@ -7110,6 +7110,7 @@ kns_request_validate() {
     KNS_PADDING=$(jq -r '.instance.options.paddingBytes // "100-1000"' "$request")
     KNS_ENC_MODE=$(jq -r '.instance.options.encryption // "native"' "$request")
     KNS_ENC_AUTH=$(jq -r '.instance.options.encryptionAuth // "x25519"' "$request")
+    KNS_PADDING_SCHEME=$(jq -c '.instance.options.paddingScheme // empty' "$request")
     KNS_LEGACY_TAG=$(jq -r '.instance.legacyTag // empty' "$request")
     KNS_CALLBACK_URL=$(jq -r '.report.callback' "$request")
     KNS_CALLBACK_TOKEN=$(jq -r '.report.oneTimeToken' "$request")
@@ -7167,6 +7168,14 @@ kns_request_validate() {
     case "$KNS_VMESS_SECURITY" in auto|aes-128-gcm|chacha20-poly1305|zero|none) ;; *) kns_emit_error invalid_request 'VMess cipher 不受支持。'; return 1 ;; esac
     case "$KNS_CONGESTION" in bbr|cubic|new_reno) ;; *) kns_emit_error invalid_request 'congestionControl 不受支持。'; return 1 ;; esac
     case "$KNS_UDP_RELAY" in native|quic) ;; *) kns_emit_error invalid_request 'udpRelayMode 不受支持。'; return 1 ;; esac
+    if [ "$KNS_PROTOCOL" = anytls ]; then
+        if [ -n "$KNS_PADDING_SCHEME" ]; then
+            printf '%s' "$KNS_PADDING_SCHEME" | jq -e 'type == "array" and length >= 1 and length <= 32 and all(.[]; type == "string" and test("^(stop|[0-9]{1,3})=[0-9c,-]{1,200}$")) and ([.[] | select(startswith("stop="))] | length) == 1' >/dev/null 2>&1 || { kns_emit_error invalid_request 'AnyTLS Padding 方案必须是 1–32 条规则，且恰好包含一条 stop=N。'; return 1; }
+        fi
+        jq -e '.instance.options | [.idleSessionCheckInterval,.idleSessionTimeout,.minIdleSession] | map(select(. != null)) | all(type == "number" and . == floor and . >= 0 and . <= 86400)' "$request" >/dev/null 2>&1 || { kns_emit_error invalid_request 'AnyTLS 空闲会话参数必须是 0–86400 的整数。'; return 1; }
+    elif jq -e '.instance.options | has("paddingScheme") or has("idleSessionCheckInterval") or has("idleSessionTimeout") or has("minIdleSession")' "$request" >/dev/null 2>&1; then
+        kns_emit_error invalid_request 'Padding 方案与空闲会话参数仅适用于 anytls。'; return 1
+    fi
     if [ "$KNS_PROTOCOL" = vless-xhttp ]; then
         jq -e '.instance.options | [.xhttpPath,.xhttpMode,.paddingBytes,.encryption,.encryptionAuth] | map(select(. != null)) | all(type == "string")' "$request" >/dev/null 2>&1 || { kns_emit_error invalid_request 'xhttp 选项必须是字符串。'; return 1; }
         case "$KNS_XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) kns_emit_error invalid_request 'xhttpMode 不受支持。'; return 1 ;; esac
@@ -7277,6 +7286,9 @@ kns_generate_node() {
           trojan) KNS_INBOUND=$(jq -cn --arg tag "$tag" --arg addr "$KNS_LISTEN_ADDR" --arg pass "$password" --arg cert "$KNS_CERT" --arg key "$KNS_KEY" --argjson p "$port" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{type:"trojan",tag:$tag,listen:$addr,listen_port:$p,users:[{name:"kns",password:$pass}],tls:{enabled:true,alpn:$alpn,certificate_path:$cert,key_path:$key}}') || return 1 ;;
           vmess) KNS_INBOUND=$(jq -cn --arg tag "$tag" --arg addr "$KNS_LISTEN_ADDR" --arg uuid "$uuid" --arg cert "$KNS_CERT" --arg key "$KNS_KEY" --argjson p "$port" --arg alter "$KNS_ALTER_ID" --arg vmesssec "$KNS_VMESS_SECURITY" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{type:"vmess",tag:$tag,listen:$addr,listen_port:$p,users:[{name:"kns",uuid:$uuid,alter_id:($alter|tonumber),security:$vmesssec}],tls:{enabled:true,alpn:$alpn,certificate_path:$cert,key_path:$key}}') || return 1 ;;
         esac
+        if [ "$KNS_PROTOCOL" = anytls ] && [ -n "$KNS_PADDING_SCHEME" ]; then
+            KNS_INBOUND=$(jq -c --argjson scheme "$KNS_PADDING_SCHEME" '. + {padding_scheme:$scheme}' <<< "$KNS_INBOUND") || return 1
+        fi
         if [ "$KNS_PROTOCOL" = vmess ]; then
             KNS_CLIENT=$(jq -cn --arg uuid "$uuid" --arg sni "$KNS_SNI" --arg alter "$KNS_ALTER_ID" --arg vmesssec "$KNS_VMESS_SECURITY" --argjson insecure "$KNS_CLIENT_INSECURE" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{uuid:$uuid,alter_id:($alter|tonumber),security:$vmesssec},tls:{enabled:true,server_name:$sni,alpn:$alpn,allow_insecure:$insecure}}') || return 1
         elif [ "$KNS_PROTOCOL" = trojan ]; then

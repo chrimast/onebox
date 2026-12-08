@@ -2,6 +2,10 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.17] - 2026-12-08
+
+- KNS adapter: AnyTLS accepts `paddingScheme` (validated, written as `padding_scheme` into the sing-box inbound) and the idle-session options (`idleSessionCheckInterval`, `idleSessionTimeout`, `minIdleSession`, accepted for the subscription side). Other protocols reject them.
+
 ## [1.0.16] - 2026-12-07
 
 - KNS script update no longer requires a pinned SHA-256: without `upgrade.scriptSha256` the script just downloaded from `main` is the target. A digest, when given, is still enforced.
