@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.17"
+ONEBOX_SCRIPT_VERSION="1.0.18"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -2245,6 +2245,7 @@ reality_sni_catalog() {
     # This is a reviewable seed pool, not a permanent ASN or reachability map.
     # Every machine probes its own DNS path at runtime; exclude Cloudflare-
     # hosted names here and diversify across networks where practical.
+    # Hosts that redirect "/" (3xx) are not listed: the probe rejects redirects.
     # Additions reviewed 2026-11-14: Netnod (TU-stiftelsen-owned) and NLnet
     # Labs (nonprofit open-source foundation); both use the existing eu group.
     cat <<'EOF'
@@ -2260,23 +2261,17 @@ cloud global www.openssl.org
 cloud global www.isc.org
 cloud global www.cesnet.cz
 cloud eu www.surf.nl
-cloud eu www.nic.cz
 cloud eu www.netnod.se
 cloud eu www.nlnetlabs.nl
 cloud us www.lacnic.net
 cloud global www.afrinic.net
 edu jp www.sinet.ad.jp
-edu jp www.osaka-u.ac.jp
-edu jp www.kyushu-u.ac.jp
 edu sg www.nus.edu.sg
 edu hk www.hku.hk
-edu hk www.hkust.edu.hk
 edu hk www.polyu.edu.hk
 edu us www.cmu.edu
 edu au www.waikato.ac.nz
-edu tw www.ncku.edu.tw
 edu tw www.ncu.edu.tw
-edu eu www.ethz.ch
 EOF
 }
 
@@ -2355,8 +2350,8 @@ normalize_reality_sni_hosts() {
     local -A normalized_sni_seen=()
     input="${input//$'\n'/ }"
     read -r -a entries <<< "$input"
-    [ "${#entries[@]}" -gt 0 ] && [ "${#entries[@]}" -le 256 ] || {
-        printf '[错误] 自定义列表需要 1–256 个域名。\n' >&2; return 1;
+    [ "${#entries[@]}" -gt 0 ] && [ "${#entries[@]}" -le 16 ] || {
+        printf '[错误] 自定义列表需要 1–16 个域名。\n' >&2; return 1;
     }
     for host in "${entries[@]}"; do
         host="${host,,}"
@@ -2381,7 +2376,7 @@ reality_sni_candidates() {
 
 select_reality_sni_preset() {
     local preset_destination="$1" preset_choice preset_index
-    local -a preset_hosts=(www.cesnet.cz www.apache.org www.surf.nl www.php.net www.nic.cz)
+    local -a preset_hosts=(www.cesnet.cz www.apache.org www.surf.nl www.php.net www.kernel.org)
     if [ "$NON_INTERACTIVE" = 1 ]; then
         printf '[提示] 使用第一个预设 SNI：%s（未经本机测速，请验证实际连接）。\n' "${preset_hosts[0]}" >&2
         printf -v "$preset_destination" '%s' "${preset_hosts[0]}"
@@ -2465,7 +2460,7 @@ configure_reality_sni_scan() {
                 fi
                 printf '[提示] 地区无效，请重新选择。\n' >&2 ;;
             5)
-                ask '输入域名/HTTPS 网址，多个用空格或逗号分隔（0 返回）: ' selection
+                ask '输入域名/HTTPS 网址，最多 16 个，用空格或逗号分隔（0 返回）: ' selection
                 [ "$selection" != 0 ] || continue
                 if candidate_text=$(normalize_reality_sni_hosts "$selection"); then
                     sni_region=all; sni_categories=all; sni_hosts="$candidate_text"; return 0
@@ -2715,10 +2710,10 @@ check_reality_sni_curl() {
 
 probe_reality_sni() {
     local host="$1" samples="${2:-3}" limit="${3:-5}" payload verify http elapsed chain
-    local round whole fraction current best_chain=0 ms=2147483647 format
+    local round whole fraction current best_chain=0 ms=2147483647 format code
     reality_sni_allowed_host "$host" || return 1
-    format='%{ssl_verify_result}\t%{http_version}\t%{time_appconnect}\t0'
-    [ "${sni_curl_certinfo:-0}" != 1 ] || format='%{ssl_verify_result}\t%{http_version}\t%{time_appconnect}\t%{num_certs}'
+    format='%{ssl_verify_result}\t%{http_version}\t%{time_appconnect}\t0\t%{http_code}'
+    [ "${sni_curl_certinfo:-0}" != 1 ] || format='%{ssl_verify_result}\t%{http_version}\t%{time_appconnect}\t%{num_certs}\t%{http_code}'
     for ((round=0; round<samples; round++)); do
         # exec replaces the command-substitution shell; no openssl/timeout/pipeline workers.
         if ! payload=$(LC_ALL=C CURL_SSL_BACKEND=openssl exec curl -q --noproxy '*' -sS --connect-timeout "$limit" --max-time "$limit" \
@@ -2727,7 +2722,9 @@ probe_reality_sni() {
             [ "$round" -gt 0 ] || return 1
             continue
         fi
-        IFS=$'\t' read -r verify http elapsed chain <<< "$payload"
+        IFS=$'\t' read -r verify http elapsed chain code <<< "$payload"
+        # A redirecting site is not a usable Reality target (HEAD without -L, so the 3xx is visible).
+        [[ "$code" =~ ^[0-9]{3}$ ]] && [[ "$code" != 3* ]] || return 1
         if [ "$verify" != 0 ] || [ "$http" != 2 ] || ! [[ "$elapsed" =~ ^[0-9]+\.[0-9]+$ && "$chain" =~ ^[0-9]+$ ]] ||
            { [ "${sni_curl_certinfo:-0}" = 1 ] && [ "$chain" = 0 ]; }; then
             [ "$round" -gt 0 ] || return 1
@@ -2836,6 +2833,18 @@ run_reality_sni_selection() {
     while read -r category candidate_region host; do
         [ -n "$host" ] && sni_host_regions["$host"]="$candidate_region"
     done < <(reality_sni_catalog)
+    if [ "${#candidates[@]}" -gt 16 ]; then
+        local -a tier_regional=() tier_global=() tier_other=()
+        for host in "${candidates[@]}"; do
+            candidate_region="${sni_host_regions[$host]:-}"
+            if [ "$sni_region" != all ] && [ "$candidate_region" = "$sni_region" ]; then tier_regional+=("$host")
+            elif [ "$candidate_region" = global ]; then tier_global+=("$host")
+            else tier_other+=("$host"); fi
+        done
+        candidates=(${tier_regional[@]+"${tier_regional[@]}"} ${tier_global[@]+"${tier_global[@]}"} ${tier_other[@]+"${tier_other[@]}"})
+        candidates=("${candidates[@]:0:16}")
+        printf '[提示] 候选超过 16 个，只检测前 16 个（地区匹配优先，其次全球通用站）。\n' >&2
+    fi
     mkfifo "$sni_work_dir/poll" || return 1
     exec 9<>"$sni_work_dir/poll" || return 1
     sni_poll_open=1
@@ -6126,7 +6135,7 @@ Reality SNI 自动检测选项（仅 add --protocol reality）:
   --sni-region all|global|us|eu|jp|hk|sg|tw|cn|au|kr（省略时自动识别出口 IP 地区）
   --sni-category all|cdn,cloud,edu
                                默认 all；与地区筛选取交集，地区包含全球通用站
-  --sni-hosts 'HOST URL ...'    自定义列表替代内置列表，空格/逗号分隔
+  --sni-hosts 'HOST URL ...'    自定义列表替代内置列表，空格/逗号分隔，最多 16 个
                                不与地区/分类筛选混用；排除 Apple 旗下域名
   --sni-jobs 1..16             并发上限，默认 8；按剩余 PID/内存额度自动下调
   --sni-samples 1..5           每站测速次数，默认 3，取最小值

@@ -2,6 +2,11 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.18] - 2026-12-08
+
+- Reality SNI auto-selection: a candidate whose `/` answers with any 3xx redirect now fails the probe (the HTTP status is read from the HEAD response). At most 16 candidates are probed; when a region plus the global sites exceed 16, regional sites come first, then global ones. Custom `--sni-hosts` lists are limited to 16 entries (was 256).
+- The built-in catalog no longer lists sites that redirect `/` (`www.nic.cz`, `www.osaka-u.ac.jp`, `www.kyushu-u.ac.jp`, `www.hkust.edu.hk`, `www.ncku.edu.tw`, `www.ethz.ch`); the last preset is now `www.kernel.org`.
+
 ## [1.0.17] - 2026-12-08
 
 - KNS adapter: AnyTLS accepts `paddingScheme` (validated, written as `padding_scheme` into the sing-box inbound) and the idle-session options (`idleSessionCheckInterval`, `idleSessionTimeout`, `minIdleSession`, accepted for the subscription side). Other protocols reject them.

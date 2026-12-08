@@ -160,7 +160,7 @@ onebox add --protocol reality --port 443 \
   --sni-jobs 4 --sni-samples 3 --sni-timeout 5
 ```
 
-自动检测参数只适用于 `add --protocol reality`。省略 `--sni-region` 时按 OneBox 出口 IP 自动识别；显式 `--sni-region all` 扫描全部地区，其他地区键扫描该地区机构与全球通用站，并优先地区机构。`--sni-category` 默认 `all`，可与地区组合。`--sni-hosts` 支持 1–256 个域名或 HTTP(S) 网址，以空格或逗号分隔，替换内置列表，不与地区/分类筛选混用；仅探测 HTTPS 443。`--sni-jobs` 为并发上限，范围 `1–16`，`--sni-samples` 范围 `1–5`，`--sni-timeout` 范围 `1–15` 秒。显式传入 `--sni` 优先，跳过所有检测步骤。
+自动检测参数只适用于 `add --protocol reality`。省略 `--sni-region` 时按 OneBox 出口 IP 自动识别；显式 `--sni-region all` 扫描全部地区，其他地区键扫描该地区机构与全球通用站，并优先地区机构。`--sni-category` 默认 `all`，可与地区组合。`--sni-hosts` 支持 1–256 个域名或 HTTP(S) 网址，以空格或逗号分隔，替换内置列表，不与地区/分类筛选混用；仅探测 HTTPS 443。`--sni-jobs` 为并发上限，范围 `1–16`，`--sni-samples` 范围 `1–5`，`--sni-timeout` 范围 `1–15` 秒。显式传入 `--sni` 优先，跳过所有检测步骤。 探测只接受 TLS 1.3 + X25519 + H2 且证书校验通过、首页不重定向（3xx 视为不通过）的站点；一次最多检测 16 个候选，自定义 `--sni-hosts` 也最多 16 个。
 
 <a id="add-node"></a>
 ## ➕ 添加节点
