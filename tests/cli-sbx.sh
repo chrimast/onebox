@@ -36,7 +36,42 @@ check_port_in_config 28441 udp
 if check_port_in_config 28441 tcp; then exit 1; fi
 link=$(cli links --tag solo --address ::1)
 [[ $link == "vless://$uuid@[::1]:28441?"*security=tls*alpn=h3*type=xhttp*path=* ]]
-change add --protocol xhttp-h23 --tag pair --port 28442 --cert real --domain test.example.org --validation http --http01-ready --firewall skip
+change add --protocol xhttp-h3 --tag quic --port 28442 --cert self --enc random --enc-auth mlkem768 --padding 20-60 --flow xtls-rprx-vision-udp443 --firewall skip
+change add --protocol xhttp-reality --tag tcp --port 28442 --sni www.sinet.ad.jp --enc xorpub --padding 80 --flow xtls-rprx-vision-udp443 --firewall skip
+conf '[.inbounds[]|select(.listen_port==28442)]|length==2 and all(.users[0].flow=="xtls-rprx-vision")'
+for proto in xhttp-h3 xhttp-reality; do
+    if (cli add --protocol "$proto" --tag duplicate --port 28442 --sni www.sinet.ad.jp --firewall skip) >/dev/null 2>&1; then exit 1; fi
+done
+url() { cli links --tag "$1" --address ::1; }
+h3=$(url quic)
+tcp=$(url tcp)
+[[ $h3 == *encryption=mlkem768x25519plus.random.*'&flow=xtls-rprx-vision-udp443&'*extra=*20-60* ]]
+[[ $tcp == *encryption=mlkem768x25519plus.xorpub.*'&flow=xtls-rprx-vision-udp443&'*extra=*80* ]]
+change edit --tag quic --port 28443 --firewall skip
+[[ $(url quic) == "${h3/28442/28443}" && $(url tcp) == "$tcp" ]]
+change edit --tag tcp --port 28443 --firewall skip
+change delete --tag quic --yes
+[[ $(url tcp) == "${tcp/28442/28443}" ]]
+change delete --tag tcp --yes
+change add --protocol xhttp-reality --tag plain --port 28442 --sni www.sinet.ad.jp --flow none --padding off --enc none --firewall skip
+plain=$(url plain)
+[[ $plain == *encryption=none* && $plain != *flow=* && $plain != *extra=* ]]
+change add --protocol xhttp-h3 --tag vision --port 28442 --cert self --flow xtls-rprx-vision --enc native --padding 32 --firewall skip
+vision=$(url vision)
+[[ $vision == *encryption=mlkem768x25519plus.native.*'&flow=xtls-rprx-vision&'*extra=*32* ]]
+change delete --tag plain --yes
+[[ $(url vision) == "$vision" ]]
+change delete --tag vision --yes
+if grep -qE '_2844[23]=' "$SECRETS_FILE"; then exit 1; fi
+if (parse_cli add --protocol xhttp-h23) >/dev/null 2>&1; then exit 1; fi
+legacy_pair() {
+    local nodes
+    nodes=$(xhttp_tls_inbounds "$1" :: "$2" "$uuid" xhttp-h23 "$tmpdir/$3.cer" "$tmpdir/$3.key" auto '')
+    jq --argjson nodes "$nodes" '.inbounds += $nodes' "$CONFIG_FILE" > "$tmpdir/new"
+    mv "$tmpdir/new" "$CONFIG_FILE"
+    restart_service
+}
+legacy_pair pair 28442 real
 conf '[.inbounds[]|select(.listen_port==28442)]|length==2 and .[0].users==.[1].users and .[0].transport==.[1].transport and (map(.tls.alpn[0])|sort)==["h2","h3"]'
 for net in tcp udp; do check_port_in_config 28442 "$net"; done
 links=$(cli links --tag pair)
@@ -77,7 +112,7 @@ change delete --tag ar --yes
 if grep -q 'REALITY_PUB_2844' "$SECRETS_FILE"; then exit 1; fi
 conf '.inbounds|length==0'
 echo anytls-reality-ok
-change add --protocol xhttp-h23 --tag dual --port 28445 --cert self --firewall skip
+legacy_pair dual 28445 self
 change edit --tag dual --new-tag updated
 change edit --tag updated --port 28446 --firewall skip
 change edit --tag updated --uuid "$uuid"
@@ -92,7 +127,9 @@ echo edit-ok
 for protocol in socks5 anytls-reality; do
     if (parse_cli add --protocol "$protocol" --cert self) >/dev/null 2>&1; then echo rejected-options-failed; exit 1; fi
 done
-if (parse_cli add --protocol xhttp-h23 --password-file "$tmpdir/pass") >/dev/null 2>&1; then exit 1; fi
+if (parse_cli add --protocol xhttp-h3 --flow bad) >/dev/null 2>&1; then exit 1; fi
+if (parse_cli add --protocol xhttp-h3 --enc none --enc-auth x25519) >/dev/null 2>&1; then exit 1; fi
+if (parse_cli add --protocol xhttp-h3 --password-file "$tmpdir/pass") >/dev/null 2>&1; then exit 1; fi
 if (parse_cli add --protocol socks5 --uuid "$uuid") >/dev/null 2>&1; then exit 1; fi
 if (parse_cli add --protocol socks5 --sni test.example.org) >/dev/null 2>&1; then exit 1; fi
 if (parse_cli add --protocol anytls-reality --sni apple.com) >/dev/null 2>&1; then exit 1; fi
@@ -102,5 +139,7 @@ ui_clear() { :; }
 pause() { :; }
 menu_action() { [[ $1 == add ]] && printf '%s\n' "$2" >> "$tmpdir/menu"; }
 NON_INTERACTIVE=0 menu_add_node <<< $'8\n9\n10\n11\n0' >/dev/null
-[[ $(<"$tmpdir/menu") == $'8\n9\n10\n11' ]]
+[[ $(<"$tmpdir/menu") == $'8\n10\n11' ]]
+NON_INTERACTIVE=0 xhttp_menu_options 8 <<< $'\n\n\n\n\n' >/dev/null
+[[ $CLI_FLOW == none && $CLI_PADDING == off && $CLI_ENC_MODE == none ]]
 echo menu-ok

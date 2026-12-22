@@ -73,11 +73,6 @@ summary{font-weight:600;padding:12px 0}details{border-top:1px solid var(--line)}
 <label data-show="real" class="wide">证书域名<input id="domain" placeholder="node.example.com"></label>
 <label data-show="dns" class="wide">Cloudflare Token 文件路径<input id="cf-token-file" placeholder="/root/cf-token"></label>
 <label data-show="http" class="wide"><input type="checkbox" id="http01-ready">已确认公网 TCP 80 长期可达</label></div></details>
-<details data-show="xhttp"><summary>XHTTP 传输与加密</summary>
-<div class="fields"><label>传输模式<select id="xhttp-mode"><option value="">auto</option><option>packet-up</option><option>stream-up</option><option>stream-one</option></select></label>
-<label>路径<input id="xhttp-path" placeholder="随机 /path"></label><label data-show="xhttp-reality">填充范围<input id="padding" placeholder="100-1000 或 off"></label>
-<label data-show="xhttp-reality">加密<select id="enc"><option value="">native</option><option>none</option><option>xorpub</option><option>random</option></select></label>
-<label data-show="auth">认证<select id="enc-auth"><option value="">x25519</option><option>mlkem768</option></select></label></div></details>
 <details open data-show="hysteria2"><summary>Hysteria2 端口跳跃</summary><div class="fields"><label>UDP 范围<input id="hop-ports" placeholder="20000-30000"></label><label>间隔（秒）<input id="hop-interval" inputmode="numeric" placeholder="30"></label></div><p>留空关闭。启用需 nftables 和 NAT 权限，云安全组也要放行。</p></details>
 <details open data-show="shadowsocks"><summary>Shadowsocks 加密方式</summary><select aria-label="加密方式" id="method"><option>aes-128-gcm</option><option>aes-256-gcm</option><option>chacha20-ietf-poly1305</option><option>2022-blake3-aes-128-gcm</option><option>2022-blake3-aes-256-gcm</option><option>2022-blake3-chacha20-poly1305</option></select></details>
 <details open data-show="argo"><summary>Argo 隧道</summary><div class="fields"><label class="wide">隧道域名<input id="tunnel" placeholder="tunnel.example.com"></label><label class="wide">Tunnel Token 文件路径<input id="tunnel-token-file" placeholder="/root/tunnel-token"></label><label class="wide">优选地址<input id="edge" placeholder="默认隧道域名"></label></div></details>
@@ -96,8 +91,7 @@ summary{font-weight:600;padding:12px 0}details{border-top:1px solid var(--line)}
 const protocols = {
   reality:['VLESS Vision · Reality','TCP','reality'],
   'xhttp-reality':['VLESS XHTTP · Reality','TCP','reality xhttp'],
-  'xhttp-h3':['VLESS XHTTP · H3','UDP','tls xhttp'],
-  'xhttp-h23':['VLESS XHTTP · H2 + H3','TCP+UDP','tls xhttp'],
+  'xhttp-h3':['VLESS XHTTP · H3 TLS','UDP','tls xhttp'],
   anytls:['AnyTLS','TCP','tls password'],
   'anytls-reality':['AnyTLS · Reality','TCP','reality password'],
   hysteria2:['Hysteria2','UDP','tls password'],
@@ -122,6 +116,12 @@ function realityHost(value) {
   host(value,'Reality SNI');
   check(!/(^|\.)(apple|icloud|mzstatic)\.com$/i.test(value),'Reality SNI 请换用非 Apple 域名');
 }
+const xOptions={
+  'xhttp-mode':['传输模式','auto','packet-up','stream-up','stream-one'],
+  flow:['流控','none','xtls-rprx-vision','xtls-rprx-vision-udp443'],
+  enc:['加密 ENC','none','native','xorpub','random'],
+  'enc-auth':['认证','x25519','mlkem768']
+};
 function generate(c) {
   const commands = [], tags = new Set(), ports = new Map();
   let low, high, http=false, prompt='';
@@ -184,16 +184,25 @@ function generate(c) {
       } else if (c.selfSni) { host(c.selfSni,'自签 SNI'); add('sni',c.selfSni); }
     }
     if (features.includes('xhttp')) {
-      check(!c['xhttp-path'] || /^\/[A-Za-z0-9._~/-]{0,126}$/.test(c['xhttp-path']),'XHTTP 路径请以 / 开头，最多 127 字符');
-      add('xhttp-mode'); add('xhttp-path');
-    }
-    if (id==='xhttp-reality') {
-      if (c.padding && c.padding!=='off') {
-        const m=c.padding.match(/^(\d{1,5})(?:-(\d{1,5}))?$/);
-        check(m && (!m[2] || +m[1]<=+m[2]),'填充请用 N、MIN-MAX 或 off');
+      const h3=id==='xhttp-h3';
+      const get=key=>c[key+'-'+id] || '';
+      const path=get('xhttp-path'), padding=get('padding') || (h3?'off':'');
+      const enc=get('enc') || (h3?'none':'');
+      check(!path || /^\/[A-Za-z0-9._~/-]{0,126}$/.test(path),`${name} 路径请以 / 开头，最多 127 字符`);
+      if (padding && padding!=='off') {
+        const m=padding.match(/^(\d{1,5})(?:-(\d{1,5}))?$/);
+        check(m && (!m[2] || +m[1]<=+m[2]),`${name} 填充请用 N、MIN-MAX 或 off`);
       }
-      add('padding'); add('enc');
-      if (c.enc!=='none') add('enc-auth');
+      function option(key,value=get(key)) {
+        const [label,...choices]=xOptions[key];
+        check(!value || choices.includes(value),`${name} ${label} 选项无效`);
+        add(key,value);
+      }
+      option('xhttp-mode'); add('xhttp-path',path);
+      option('flow',get('flow') || (h3?'none':''));
+      option('enc',enc);
+      if (enc!=='none') option('enc-auth');
+      add('padding',padding);
     }
     if (id==='argo') {
       host(c.tunnel,'Argo'); add('domain',c.tunnel);
@@ -223,6 +232,20 @@ function generate(c) {
 'use strict';
 const $=id=>document.getElementById(id);
 const form=$('config');
+function xFields(id) {
+  const h3=id==='xhttp-h3';
+  function select(key,defaultValue,attrs='') {
+    const [label,...choices]=xOptions[key];
+    const options=choices.map(v=>`<option>${v}</option>`).join('');
+    return `<label ${attrs}>${label}<select id="${key}-${id}">${defaultValue?`<option value="">默认 · ${defaultValue}</option>`:''}${options}</select></label>`;
+  }
+  return `${select('xhttp-mode','auto')}
+    <label>路径<input id="xhttp-path-${id}" placeholder="随机 /path"></label>
+    ${select('flow',h3?'':'xtls-rprx-vision','class="wide"')}
+    ${select('enc',h3?'':'native')}
+    ${select('enc-auth','x25519',`data-show="auth-${id}"`)}
+    <label class="wide">填充（off、N 或 MIN-MAX）<input id="padding-${id}" placeholder="${h3?'off':'100-1000'}"></label>`;
+}
 for (const [id,[name,net,features]] of Object.entries(protocols)) {
   $('nodes').insertAdjacentHTML('beforeend',`
     <div class="pick"><label><input type="checkbox" id="${id}" ${id==='reality'?'checked':''}>${name}<small>${net}</small></label>
@@ -230,6 +253,7 @@ for (const [id,[name,net,features]] of Object.entries(protocols)) {
     <div class="fields" data-show="selected-${id}">
       <label class="${features.includes('password')?'':'wide'}">${id==='socks5'?'用户名（节点名）':'节点名称'}<input id="tag-${id}"></label>
       ${features.includes('password')?`<label>密码文件路径<input id="password-${id}" placeholder="默认随机密码"></label>`:''}
+      ${features.includes('xhttp')?xFields(id):''}
       ${id==='socks5'?'<p class="wide">SOCKS5 本身不加密，请限制访问来源。</p>':''}
     </div>`);
 }
@@ -264,9 +288,10 @@ function render() {
   for (const field of form.querySelectorAll('input,select')) c[field.id]=field.type==='checkbox'?field.checked:field.value.trim();
   const selected=Object.keys(protocols).filter(id=>c[id]);
   $('count').textContent=`已选 ${selected.length} 个协议`;
-  const show={auto:!c.sni,filter:!c['sni-hosts'],auth:c['xhttp-reality'] && c.enc!=='none',
+  const show={auto:!c.sni,filter:!c['sni-hosts'],
     real:c.cert==='real',self:c.cert==='self',dns:c.cert==='real'&&c.validation==='dns',http:c.cert==='real'&&c.validation==='http'};
   for (const id of selected) {
+    show['auth-'+id]=c['enc-'+id]!=='none';
     show[id]=show['selected-'+id]=true;
     for (const key of protocols[id][2].split(' ')) show[key]=true;
     if (protocols[id][0].startsWith('VLESS') || id==='tuic') show.uuid=true;
@@ -293,7 +318,7 @@ function parseSaved(text) {
       const value=raw?.startsWith("'")?raw.slice(1,-1).replaceAll("'\\''","'"):raw;
       if (key==='uuid') continue;
       let field=key;
-      if (key==='port'||key==='tag') field=key+'-'+id;
+      if (['port','tag','padding','xhttp-path'].includes(key) || Object.hasOwn(xOptions,key)) field=key+'-'+id;
       if (key==='password-file') field='password-'+id;
       if (key==='domain' && id==='argo') field='tunnel';
       if (key==='sni' && protocols[id][2].includes('tls')) field='selfSni';

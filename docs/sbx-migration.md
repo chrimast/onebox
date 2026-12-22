@@ -18,16 +18,16 @@ ss -H -lntu
 | `vlpt` | `port_vl_re` | `reality-vision` | `reality` | TCP |
 | `xhpt` | `port_xh` | `xhttp-reality` | `xhttp-reality` | TCP，Reality + ENC |
 | `xupt` | `port_xu` | `xhttp-h3` | `xhttp-h3` | UDP，TLS/H3 |
-| `xcpt` | `port_xc` | `xhttp-h23` 和 `xc-quic` | `xhttp-h23` | 同号 TCP + UDP，只建一次 |
+| `xcpt` | `port_xc` | `xhttp-h23` 和 `xc-quic` | 仅盘点旧 H23 | 按需分别新建 Reality TCP 和 TLS/H3 UDP，旧 TLS/H2 配置不通用 |
 | `anpt` | `port_an` | `anytls-sb` | `anytls` | TCP，TLS |
 | `arpt` | `port_ar` | `anyreality-sb` | `anytls-reality` | TCP，Reality |
 | `hypt` | `port_hy2` | `hy2-sb` | `hysteria2` | UDP |
 | `sopt` | `port_so` | `socks5-sb` | `socks5` | TCP，另测实际需要的 UDP 转发 |
 
-容器入口以变量名本身作为端口文件名，该版本没有 `xupt`、`xcpt` 两组写入逻辑。自定义入站、多用户、额外路由或旧版其他协议逐项另审，不能只凭表格认定全迁完。
+容器入口以变量名本身作为端口文件名，盘点工具也识别部分版本的 `xupt`、`xcpt` 标记。自定义入站、多用户、额外路由或旧版其他协议逐项另审，不能只凭表格认定全迁完。
 
 - 确认已有受保护的整机或卷快照可恢复，覆盖旧数据、服务定义、自动启动、证书续期和防火墙；容器保留原镜像、卷和部署定义。保留旧客户端配置，不上传快照或提取凭据。仅登记主机代号、协议、内外端口、批次、验证结果和回退负责人。
-- 查清旧入口的 DNS、CDN、NAT、云安全组、IPv4/IPv6 和 HY2 跳跃范围。`ss` 看不到所有转发端口。避开所有这些端口及范围，尤其不能只看 TCP 就分配 `xcpt`。在另一台主机也需独立公网映射；同一公网地址和传输层端口不能同时指向两套服务。
+- 查清旧入口的 DNS、CDN、NAT、云安全组、IPv4/IPv6 和 HY2 跳跃范围。`ss` 看不到所有转发端口。避开所有这些端口及范围，同号部署时需分别检查 TCP 和 UDP。在另一台主机也需独立公网映射；同一公网地址和传输层端口不能同时指向两套服务。
 - 不执行 `sbx rep`、`sbx del` 或重跑旧安装器。旧版重置会改写数据，部分路径还会清空 NAT `PREROUTING` 链。不要按进程名批量停止 `sing-box`。
 
 ## 2. 先在目标机建一个节点
@@ -50,7 +50,6 @@ onebox add --protocol reality --tag batch1-vl --port 18441 --firewall skip --non
 ```bash
 onebox add --protocol xhttp-reality --tag batch1-xh --port 18442 --enc native --enc-auth mlkem768 --firewall skip --non-interactive >/dev/null 2>&1 || echo '添加失败，请暂停'
 onebox add --protocol xhttp-h3 --tag batch1-xu --port 18443 --firewall skip --non-interactive >/dev/null 2>&1 || echo '添加失败，请暂停'
-onebox add --protocol xhttp-h23 --tag batch1-xc --port 18444 --firewall skip --non-interactive >/dev/null 2>&1 || echo '添加失败，请暂停'
 onebox add --protocol anytls --tag batch1-an --port 18445 --cert self --firewall skip --non-interactive >/dev/null 2>&1 || echo '添加失败，请暂停'
 onebox add --protocol anytls-reality --tag batch1-ar --port 18446 --firewall skip --non-interactive >/dev/null 2>&1 || echo '添加失败，请暂停'
 onebox add --protocol hysteria2 --tag batch1-hy --port 18447 --cert self --firewall skip --non-interactive >/dev/null 2>&1 || echo '添加失败，请暂停'
@@ -71,7 +70,7 @@ onebox check >/dev/null 2>&1 && onebox status >/dev/null 2>&1 && ss -H -lntu
 ```
 
 1. 检查命令成功、预期监听齐全，旧节点仍可用。通过现有受控交付渠道把新节点交给一台试用客户端，另建配置、保留旧配置。需要导出时使用 `onebox links --tag` 加对应 tag，**只将输出直接送入已配置的安全接收端**，不要裸跑、贴进工单或写入盘点表。核对公网地址、外部端口及客户端支持的导入格式。
-2. 从实际使用网络强制选中新节点，关闭自动回退，验证握手、DNS、真实请求和断线重连。H23 分别测 TCP/H2 和 UDP/H3，不能把降级到 H2 当作 H3 成功；HY2 另测 UDP 和实际跳跃。再切回旧配置做一次回退演练。
+2. 从实际使用网络强制选中新节点，关闭自动回退，验证握手、DNS、真实请求和断线重连。旧 H23 分别测 TCP/H2 和 UDP/H3，新建的两条链接分别测 Reality TCP 和 TLS/H3 UDP；HY2 另测 UDP 和实际跳跃。再切回旧配置做一次回退演练。
 3. 一小组用户切换并观察一个业务高峰；通过后再扩下一批。每次新增后复测已迁节点。保持旧地址、映射、凭据和服务不变；不要提前全局改 DNS 或替换旧订阅。
 
 **KNS 可选，独立于 sbx。** `onebox kns schema` 和 `onebox kns discover` 用于核对本机能力及 OneBox 已有入站，不扫描 `$HOME/agsbx`。`import` 涉及凭据交付，`claim` 会改写受支持的 OneBox 入站并重载服务，都不是本次盘点步骤。需要托管时按 [KNS 接口说明](../README.md#-komari-kns-适配器) 单独审批，以实际可导入性为准；不支持的节点继续由 OneBox CLI 管理。不要让 KNS 和 CLI 重复建同一个端口。

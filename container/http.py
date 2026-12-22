@@ -31,11 +31,14 @@ def link(row):
                      allowInsecure=int(tls['allowInsecure']))
     if node['type'] == 'vless':
         transport = node.get('transport', {})
-        query.update(encryption='none', type=transport.get('type', 'tcp'))
+        query.update(encryption=client.get('encryption', 'none'), type=transport.get('type', 'tcp'))
         if transport:
             query.update(path=transport['path'], mode=transport['mode'])
-        if node['users'][0].get('flow'):
-            query['flow'] = node['users'][0]['flow']
+            if 'x_padding_bytes' in transport:
+                query['extra'] = json.dumps({'xPaddingBytes': transport['x_padding_bytes']}, separators=(',', ':'))
+        flow = client.get('credential', {}).get('flow') or node['users'][0].get('flow')
+        if flow:
+            query['flow'] = flow
         if node['tls'].get('certificate_path'):
             query.update(security='tls', alpn=node['tls']['alpn'][0])
     return f"{node['type']}://{user}@{host}:{node['listen_port']}?{urlencode(query)}#{tag}\n"

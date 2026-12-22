@@ -20,7 +20,7 @@
 - [容器部署与 Compose 示例](container/README.md) 使用同一份 OneBox 脚本。容器支持范围见部署说明。
 - [从 SBX 迁移](docs/sbx-migration.md)：先用 `bash tools/sbx-ports.sh` 盘点旧端口，在其他端口验证新节点后再切换。旧订阅地址和凭据不会自动迁移。
 
-新增 `xhttp-h3`（UDP）、`xhttp-h23`（同端口 TCP 和 UDP）、`socks5`（强制认证，用户名为节点名）和 `anytls-reality`。KNS 的 Reality SNI 留空时由节点优选，失败回退 `www.viewsonic.com`。
+新增 `socks5`（强制认证，用户名为节点名）和 `anytls-reality`。KNS 的 Reality SNI 留空时由节点优选，失败回退 `www.viewsonic.com`。
 
 ## ✨ 功能概览
 
@@ -176,6 +176,21 @@ onebox add --protocol reality --port 443 \
 
 <a id="add-node"></a>
 ## ➕ 添加节点
+
+### 分别配置 XHTTP Reality 和 H3
+
+网页上分别勾选 XHTTP Reality（TCP）和 XHTTP H3（UDP），为各自设置端口、ENC、Padding 和 Flow。两者可用同一个端口号，需分别放行 TCP 和 UDP。H3 使用 TLS 和 `alpn=h3`，不会提供 TLS/H2。原有 H23 节点仍可管理，不再新建。
+
+CLI 每次添加一个节点。下面两条命令使用同一个端口，分别导出链接。自签证书仅适合测试。
+
+```bash
+onebox add --protocol xhttp-reality --tag xh --port 18446 --enc native --enc-auth x25519 --padding 100-1000 --flow xtls-rprx-vision --non-interactive
+onebox add --protocol xhttp-h3 --tag xu --port 18446 --cert self --enc none --padding off --flow none --non-interactive
+```
+
+CLI 默认值如上。`--enc` 可选 `none`、`native`、`xorpub`、`random`，开启后 `--enc-auth` 可选 `x25519` 或 `mlkem768`。`--padding` 接受 `off`、`N` 或 `MIN-MAX`。`--flow` 还可选 `xtls-rprx-vision-udp443`，服务端使用普通 Vision，客户端链接保留 `-udp443`。
+
+容器在 [Compose 示例](container/compose.yaml) 中设置 `xhpt: "18446"` 和 `xupt: "18446"`，映射同号 TCP 和 UDP。分别使用 `xhpt_`、`xupt_` 加 `enc`、`enc_auth`、`padding`、`flow`，例如 `xhpt_enc: native` 和 `xupt_padding: "off"`。容器沿用原默认值，两侧 ENC、Padding 和 Flow 均默认关闭。旧环境请删除 `xcpt`。
 
 新建 XHTTP 节点使用 MiChongs sing-box。已有旧版 sing-box 的机器先更新管理脚本，再执行 `onebox update` 升级内核。旧 Xray 节点继续使用原服务，不自动迁移。
 

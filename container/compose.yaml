@@ -12,16 +12,22 @@ services:
       hypt: "18444"
       # WS: "1"
       # sopt: "18445"
+      # xhpt: "18446"
+      # xhpt_enc: native
+      # xhpt_enc_auth: x25519
+      # xhpt_padding: "100-1000"
+      # xhpt_flow: xtls-rprx-vision
       # xupt: "18446"
-      # xcpt: "18447"
+      # xupt_enc: none
+      # xupt_padding: "off"
+      # xupt_flow: none
     ports:
       - "127.0.0.1:3000:3000"
       - "127.0.0.1:18443:18443/tcp"
       - "127.0.0.1:18444:18444/udp"
       # - "127.0.0.1:18445:18445/tcp"
       # - "127.0.0.1:18446:18446/udp"
-      # - "127.0.0.1:18447:18447/tcp"
-      # - "127.0.0.1:18447:18447/udp"
+      # - "127.0.0.1:18446:18446/tcp"
     volumes:
       - data:/etc/onebox
     healthcheck:

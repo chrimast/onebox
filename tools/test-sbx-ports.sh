@@ -21,6 +21,10 @@ diff -qr ../before .
 mkdir container
 printf '443\n' >container/vlpt
 [[ $(bash "$cd_old" container) == 'vlpt reality 443' ]]
+printf '444\n' >container/xupt
+printf '445\n' >container/xcpt
+[[ $(bash "$cd_old" container) == $'vlpt reality 443\nxupt xhttp-h3 444\nxcpt xhttp-h23 445' ]]
+rm container/xupt container/xcpt
 reject() {
     if bash "$cd_old" container >../out 2>&1; then exit 1; fi
     ! grep -q do-not-show ../out || exit 1

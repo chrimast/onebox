@@ -559,8 +559,8 @@ load_secrets() {
     for key in $(compgen -A variable); do
         case "$key" in
             REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) unset "$key" || return 1 ;;
-            REALITY_PUB_*|VLESS_ENC_*|ARGO_IP_*|ARGO_DOMAIN_*|XRAY_PUB_*|XRAY_ENC_*)
-                [[ "$key" =~ ^(REALITY_PUB|VLESS_ENC|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
+            REALITY_PUB_*|VLESS_ENC_*|VLESS_FLOW_*|H3_ENC_*|H3_FLOW_*|ARGO_IP_*|ARGO_DOMAIN_*|XRAY_PUB_*|XRAY_ENC_*)
+                [[ "$key" =~ ^(REALITY_PUB|VLESS_ENC|VLESS_FLOW|H3_ENC|H3_FLOW|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
         esac
     done
     [ -f "$SECRETS_FILE" ] || return 0
@@ -571,7 +571,7 @@ load_secrets() {
         val="${BASH_REMATCH[2]}"
         case "$key" in
             REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) ;;
-            *) [[ "$key" =~ ^(REALITY_PUB|VLESS_ENC|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] || continue ;;
+            *) [[ "$key" =~ ^(REALITY_PUB|VLESS_ENC|VLESS_FLOW|H3_ENC|H3_FLOW|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] || continue ;;
         esac
         printf -v "$key" '%s' "$val" || return 1
     done < "$SECRETS_FILE"
@@ -719,7 +719,10 @@ cleanup_node_secrets() {
     if [ "$is_argo" -eq 1 ]; then
         remove_secret "ARGO_IP_${port}" || return 1
         remove_secret "ARGO_DOMAIN_${port}" || return 1
+    elif [ "$type" = xhttp-h3 ]; then
+        remove_secret "H3_ENC_$port" && remove_secret "H3_FLOW_$port" || return 1
     elif [ "$type" == "vless" ]; then
+        remove_secret "VLESS_FLOW_$port" || return 1
         remove_secret "REALITY_PUB_${port}" && remove_secret "VLESS_ENC_${port}" || return 1
     fi
     return 0
@@ -3579,6 +3582,8 @@ build_share_url() {
                     [ -n "$PUB" ] || return 1
                     enc=$(kns_mi_encryption "$PORT" "$(jq -r '.decryption // "none"' <<< "$node")") || return 1
                     flow=$(jq -r '.users[0].flow // ""' <<< "$node")
+                    local flow_key="VLESS_FLOW_$PORT"
+                    if [ "$flow" = xtls-rprx-vision ]; then flow=${!flow_key:-$flow}; fi
                     mode=$(jq -r '.transport.mode // "auto"' <<< "$node")
                     path=$(jq -r '.transport.path' <<< "$node")
                     pad=$(jq -r '.transport.x_padding_bytes // ""' <<< "$node")
@@ -3599,11 +3604,17 @@ build_share_url() {
                 printf '%s\n' "vless://${N_UUID}@${A_IP_URI}:443?encryption=none&security=tls&type=ws&host=${A_DOM}&path=%2Fargo&sni=${A_DOM}#${TAG}"
             elif [ -n "$CERT_PATH" ]; then
                 [ -n "$CONN_ADDR" ] || return 1
-                local path mode alpn suffix=""
-                IFS=$'\t' read -r path mode alpn < <(jq -r --arg tag "$TAG" '.inbounds[] | select(.tag==$tag and .transport.type=="xhttp") | [.transport.path,.transport.mode,.tls.alpn[0]] | @tsv' "$CONFIG_FILE") || return 1
+                local path mode alpn suffix="" node enc flow pad extra="" flow_key="H3_FLOW_$PORT"
+                node=$(jq -ce --arg tag "$TAG" '.inbounds[] | select(.tag==$tag and .transport.type=="xhttp")' "$CONFIG_FILE") || return 1
+                enc=$(kns_mi_encryption "$PORT" "$(jq -r '.decryption // "none"' <<< "$node")" H3) || return 1
+                flow=$(jq -r '.users[0].flow // ""' <<< "$node")
+                if [ "$flow" = xtls-rprx-vision ]; then flow=${!flow_key:-$flow}; fi
+                pad=$(jq -r '.transport.x_padding_bytes // ""' <<< "$node")
+                [ -z "$pad" ] || extra="&extra=$(url_encode "$(jq -cn --arg p "$pad" '{xPaddingBytes:$p}')")"
+                IFS=$'\t' read -r path mode alpn < <(jq -r '[.transport.path,.transport.mode,.tls.alpn[0]] | @tsv' <<< "$node") || return 1
                 path=$(url_encode "$path") || return 1
                 while :; do
-                    printf '%s\n' "vless://${N_UUID}@${CONN_ADDR_URI}:${PORT}?encryption=none&security=tls${SNI_URL}&alpn=${alpn}&insecure=${CONN_INSECURE}&allowInsecure=${CONN_INSECURE}&type=xhttp&path=${path}&mode=${mode}#${TAG}${suffix}"
+                    printf '%s\n' "vless://${N_UUID}@${CONN_ADDR_URI}:${PORT}?encryption=${enc}${flow:+&flow=$flow}&security=tls${SNI_URL}&alpn=${alpn}&insecure=${CONN_INSECURE}&allowInsecure=${CONN_INSECURE}&type=xhttp&path=${path}&mode=${mode}${extra}#${TAG}${suffix}"
                     [ "$alpn" = h2 ] || break
                     alpn=h3 suffix=-h3
                 done
@@ -3860,16 +3871,15 @@ menu_add_node() {
         echo -e " 4) AnyTLS"
         echo -e " 5) VLESS-Argo"
         echo -e " 6) Shadowsocks"
-        echo -e " 7) VLESS-XHTTP-REALITY（MiChongs）"
+        echo -e " 7) VLESS-XHTTP-REALITY（TCP，可与 H3 同端口）"
         echo ' 8) VLESS-XHTTP-H3（TLS，UDP）'
-        echo ' 9) VLESS-XHTTP-H23（TLS，TCP+UDP）'
         echo '10) SOCKS5（TCP，用户名为节点名称，密码认证）'
         echo '11) AnyTLS-REALITY'
         echo -e " 0) 返回\n"
-        ask "请选择 [0-11]: " proto_idx
+        ask "请选择 [0-8/10/11]: " proto_idx
         case "$proto_idx" in
             0) return 0 ;;
-            [1-9]|10|11) menu_action add "$proto_idx"; pause ;;
+            [1-8]|10|11) menu_action add "$proto_idx"; pause ;;
             *) echo -e "${RED}[错误] 输入错误，请重新选择！${PLAIN}"; sleep 1 ;;
         esac
     done
@@ -3880,6 +3890,33 @@ socks_inbounds() {
     socks_auth_valid "$1" "$4" || return 1
     jq -cn --arg tag "$1" --arg addr "$2" --argjson p "$3" --rawfile pass <(printf '%s' "$4") '
       [{type:"socks",tag:$tag,listen:$addr,listen_port:$p,users:[{username:$tag,password:$pass}]}]'
+}
+
+# Sets dec and enc in the caller, keeping private material out of share URLs.
+mi_generate_encryption() {
+    local keys idx=1
+    keys=$(/usr/local/lib/onebox/sing-box generate vless-encryption) || return 1
+    [ "$2" != mlkem768 ] || idx=2
+    dec=$(awk -F'"' -v i="$idx" '$2=="decryption" && ++n==i {print $4}' <<< "$keys")
+    enc=$(awk -F'"' -v i="$idx" '$2=="encryption" && ++n==i {print $4}' <<< "$keys")
+    [[ $dec == mlkem768x25519plus.native.* && $enc == mlkem768x25519plus.native.* ]] || return 1
+    dec=${dec/.native./.${1}.}
+    enc=${enc/.native./.${1}.}
+}
+
+cli_xhttp_options() {
+    local dec=none enc=none flow=${CLI_FLOW%-udp443} prefix=$2
+    if [ "$CLI_ENC_MODE" != none ]; then
+        mi_generate_encryption "$CLI_ENC_MODE" "$CLI_ENC_AUTH" || return 1
+        save_secret "${prefix}_ENC_$PORT" "$enc" || return 1
+    fi
+    if [ "$CLI_FLOW" = xtls-rprx-vision-udp443 ]; then
+        save_secret "${prefix}_FLOW_$PORT" "$CLI_FLOW" || return 1
+    fi
+    jq -c --arg flow "$flow" --arg pad "$CLI_PADDING" --arg dec "$dec" '
+      (if $flow=="none" then del(.users[0].flow) else .users[0].flow=$flow end)
+      | if $pad!="off" then .transport.x_padding_bytes=$pad else . end
+      | if $dec!="none" then .decryption=$dec else . end' <<< "$1"
 }
 
 xhttp_tls_inbounds() {
@@ -3896,7 +3933,7 @@ xhttp_tls_inbounds() {
 
 add_config() {
         local proto_idx="${1:-$CLI_PROTOCOL_INDEX}"
-        if [ "$proto_idx" = 7 ] && [ "$NON_INTERACTIVE" = 0 ]; then xhttp_menu_options || return 1; fi
+        if [[ $proto_idx == 7 || $proto_idx == 8 ]] && [ "$NON_INTERACTIVE" = 0 ]; then xhttp_menu_options "$proto_idx" || return 1; fi
         load_secrets
         local DEF_PORT
         if [ -n "${CLI_PORT:-}" ] && [ "$NON_INTERACTIVE" = 1 ]; then DEF_PORT="$CLI_PORT"
@@ -3908,7 +3945,7 @@ add_config() {
         if [[ "$proto_idx" == "7" || "$proto_idx" == "1" || "$proto_idx" == "4" || "$proto_idx" == 10 || "$proto_idx" == 11 ]]; then f_proto="tcp"; check_proto="tcp"
         elif [[ "$proto_idx" == "2" || "$proto_idx" == "3" || "$proto_idx" == "8" ]]; then f_proto="udp"; check_proto="udp"
         elif [ "$proto_idx" == "5" ]; then f_proto=""; check_proto="tcp"
-        elif [[ "$proto_idx" == 6 || "$proto_idx" == 9 ]]; then f_proto="both"; check_proto="both"
+        elif [[ "$proto_idx" == 6 ]]; then f_proto="both"; check_proto="both"
         fi
 
         while true; do
@@ -3936,7 +3973,6 @@ add_config() {
             1) DEF_TAG="vless-reality" ;;
             7) DEF_TAG="vless-xhttp" ;;
             8) DEF_TAG=xhttp-h3 ;;
-            9) DEF_TAG=xhttp-h23 ;;
             10) DEF_TAG=socks5 ;;
             11) DEF_TAG=anytls-reality ;;
             2) DEF_TAG="hysteria2" ;;
@@ -3972,7 +4008,7 @@ add_config() {
         fi
 
         case "$proto_idx" in
-            2|3|4|8|9) prompt_cert_type || return 1 ;;
+            2|3|4|8) prompt_cert_type || return 1 ;;
         esac
         local hop_range="${CLI_HOP_PORTS:-}" hop_interval="${CLI_HOP_INTERVAL:-30}"
         if [ "$proto_idx" = 2 ] && [ "$NON_INTERACTIVE" = 0 ]; then
@@ -4002,14 +4038,12 @@ add_config() {
                 KNS_INBOUND=$(jq -cn --arg tag "$TAG" --argjson p "$PORT" --arg uuid "$UUID" --arg sni "$SNI" --arg pk "$PK" --arg sid "$SID" \
                   '{type:"vless",tag:$tag,listen:"::",listen_port:$p,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$pk,short_id:[$sid]}}}') || { restore_config_and_service; return 1; }
                 if [ "$proto_idx" = 7 ]; then
-                    local KNS_CLIENT KNS_CLIENT_PROTOCOL KNS_INSTANCE_FILE='' KNS_INSTANCE_ID="$TAG" KNS_SNI="$SNI"
-                    local KNS_XHTTP_PATH="$CLI_XHTTP_PATH" KNS_XHTTP_MODE="$CLI_XHTTP_MODE" KNS_PADDING="$CLI_PADDING"
-                    local KNS_ENC_MODE="$CLI_ENC_MODE" KNS_ENC_AUTH="$CLI_ENC_AUTH"
-                    KNS_CLIENT=$(jq -cn --arg pub "$PUB" '{tls:{public_key:$pub}}') &&
-                    kns_mi_xhttp && kns_mi_secrets_save "$KNS_CLIENT" "$PORT" || jq_ok=0
-                else
-                    save_secret "REALITY_PUB_${PORT}" "$PUB" || jq_ok=0
+                    local path=$CLI_XHTTP_PATH
+                    [ -n "$path" ] || path="/$(/usr/local/lib/onebox/sing-box generate rand --hex 4)" || { restore_config_and_service; return 1; }
+                    KNS_INBOUND=$(jq -c --arg path "$path" --arg mode "$CLI_XHTTP_MODE" '.transport={type:"xhttp",path:$path,mode:$mode}' <<< "$KNS_INBOUND") &&
+                    KNS_INBOUND=$(cli_xhttp_options "$KNS_INBOUND" VLESS) || jq_ok=0
                 fi
+                save_secret "REALITY_PUB_${PORT}" "$PUB" || jq_ok=0
                 if [ "$jq_ok" = 1 ]; then
                     apply_jq_config '.inbounds += [$inbound]' --argjson inbound "$KNS_INBOUND" || jq_ok=0
                 fi
@@ -4033,13 +4067,15 @@ add_config() {
                 nodes=$(socks_inbounds "$TAG" :: "$PORT" "$PASS") || { restore_config_and_service; return 1; }
                 apply_jq_config '.inbounds += $nodes[0]' --slurpfile nodes <(printf '%s' "$nodes") || jq_ok=0
                 ;;
-            8|9)
+            8)
                 local UUID nodes proto=xhttp-h3
                 UUID=$(get_uuid) || return 1
-                [ "$proto_idx" != 9 ] || proto=xhttp-h23
                 nodes=$(xhttp_tls_inbounds "$TAG" :: "$PORT" "$UUID" "$proto" "$SEL_CERT" "$SEL_KEY" \
                     "${CLI_XHTTP_MODE:-}" "${CLI_XHTTP_PATH:-}") || { restore_config_and_service; return 1; }
-                apply_jq_config '.inbounds += $nodes[0]' --slurpfile nodes <(printf '%s' "$nodes") || jq_ok=0
+                local inbound
+                inbound=$(jq -ce '.[0]' <<< "$nodes") &&
+                inbound=$(cli_xhttp_options "$inbound" H3) &&
+                apply_jq_config '.inbounds += [$inbound]' --argjson inbound "$inbound" || jq_ok=0
                 ;;
             2)
                 local PASS
@@ -4419,17 +4455,19 @@ modify_config() {
                 if [ "$(jq -r --arg tag "$TAG" '[.inbounds[] | select(.tag==$tag) | .transport.type] | .[0] // ""' "$CONFIG_FILE" 2>/dev/null)" == "ws" ]; then
                     IS_ARGO=1
                 fi
+                local SEC_TYPE="" key old_key keys=()
                 if [ "$IS_REALITY_NODE" -eq 1 ]; then
-                    local var_enc="VLESS_ENC_${OLD_PORT}"
-                    if [ -n "${!var_enc:-}" ]; then
-                        save_secret "VLESS_ENC_${NEW_PORT}" "${!var_enc}" || { restore_config_and_service; return 1; }
-                    fi
-                    local var_pub="REALITY_PUB_${OLD_PORT}"
-                    local PUB="${!var_pub}"
-                    if [ -n "$PUB" ]; then
-                        save_secret "REALITY_PUB_${NEW_PORT}" "$PUB" || { restore_config_and_service || return 1; return 1; }
-                    fi
+                    SEC_TYPE=vless
+                    keys=(REALITY_PUB VLESS_ENC VLESS_FLOW)
+                elif jq -e "$JQ_NODE"'h3' <<< "$node" >/dev/null; then
+                    SEC_TYPE=xhttp-h3
+                    keys=(H3_ENC H3_FLOW)
                 fi
+                for key in "${keys[@]}"; do
+                    old_key="${key}_${OLD_PORT}"
+                    [ -n "${!old_key:-}" ] || continue
+                    save_secret "${key}_${NEW_PORT}" "${!old_key}" || { restore_config_and_service; return 1; }
+                done
                 if [ "$IS_ARGO" -eq 1 ]; then
                     local var_ip="ARGO_IP_${OLD_PORT}"
                     local var_dom="ARGO_DOMAIN_${OLD_PORT}"
@@ -4443,8 +4481,6 @@ modify_config() {
                     fi
                 fi
 
-                local SEC_TYPE=""
-                [ "$IS_REALITY_NODE" -eq 1 ] && SEC_TYPE="vless"
                 if [ "$OLD_PORT" != "$NEW_PORT" ]; then
                     cleanup_node_secrets "$OLD_PORT" "$SEC_TYPE" "$IS_ARGO" || { restore_config_and_service || return 1; return 1; }
                 fi
@@ -4555,7 +4591,7 @@ del_config() {
         local TYPE PORT node f_proto IS_ARGO=0
         node=$(menu_node_snapshot "$TAG") || return 1
         PORT=$(jq -er '.listen_port' <<< "$node") || return 1
-        TYPE=$(jq -r 'if .tls.reality.enabled then "vless" else "" end' <<< "$node") || return 1
+        TYPE=$(jq -r 'if .tls.reality.enabled then "vless" elif .transport.type=="xhttp" and .tls.alpn==["h3"] then "xhttp-h3" else "" end' <<< "$node") || return 1
         f_proto=$(node_network "$node") || return 1
         if [ "$f_proto" = argo ]; then IS_ARGO=1; f_proto=""; fi
 
@@ -5335,9 +5371,10 @@ xray_menu_select() {
 }
 
 xhttp_menu_options() {
-    local v
+    local v title='Reality TCP' pad=100-1000 enc=native flow=xtls-rprx-vision
+    if [ "${1:-7}" = 8 ]; then title='H3 TLS UDP'; pad=off; enc=none; flow=none; fi
     ui_clear
-    echo -e "添加节点: VLESS + XHTTP + Reality（MiChongs sing-box，需客户端支持 XHTTP）\n直接回车使用方括号内的默认值。\n"
+    echo -e "添加节点: VLESS + XHTTP + $title（MiChongs sing-box，需客户端支持 XHTTP）\n直接回车使用方括号内的默认值。\n"
     ask "XHTTP 模式 auto/packet-up/stream-up/stream-one [auto]: " v; v="${v:-auto}"
     case "$v" in auto|packet-up|stream-up|stream-one) CLI_XHTTP_MODE="$v" ;; *) echo -e "${RED}[错误] 模式无效。${PLAIN}"; return 1 ;; esac
     ask "XHTTP 路径 [留空随机]: " v
@@ -5345,13 +5382,16 @@ xhttp_menu_options() {
         [[ "$v" =~ ^/[A-Za-z0-9._~/-]{0,126}$ ]] || { echo -e "${RED}[错误] 路径须以 / 开头，且只含字母、数字、. _ ~ / -。${PLAIN}"; return 1; }
         CLI_XHTTP_PATH="$v"
     else CLI_XHTTP_PATH=""; fi
-    ask "Padding 字节 N、MIN-MAX 或 off [100-1000]: " v; v="${v:-100-1000}"
+    ask "Padding 字节 N、MIN-MAX 或 off [$pad]: " v; v="${v:-$pad}"
     if [ "$v" != off ]; then
         [[ "$v" =~ ^([0-9]{1,5})(-([0-9]{1,5}))?$ ]] || { echo -e "${RED}[错误] Padding 格式无效。${PLAIN}"; return 1; }
         [ -z "${BASH_REMATCH[3]}" ] || [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[3]}" ] || { echo -e "${RED}[错误] Padding 最小值不能大于最大值。${PLAIN}"; return 1; }
     fi
     CLI_PADDING="$v"
-    ask "VLESS Encryption none/native/xorpub/random [native]: " v; v="${v:-native}"
+    ask "Flow none/xtls-rprx-vision/xtls-rprx-vision-udp443 [$flow]: " v
+    CLI_FLOW=${v:-$flow}
+    case "$CLI_FLOW" in none|xtls-rprx-vision|xtls-rprx-vision-udp443) ;; *) echo 'Flow 无效。'; return 1 ;; esac
+    ask "VLESS Encryption none/native/xorpub/random [$enc]: " v; v="${v:-$enc}"
     case "$v" in none|native|xorpub|random) CLI_ENC_MODE="$v" ;; *) echo -e "${RED}[错误] Encryption 无效。${PLAIN}"; return 1 ;; esac
     CLI_ENC_AUTH=x25519
     if [ "$CLI_ENC_MODE" != none ]; then
@@ -6125,7 +6165,7 @@ onebox -n 使用上述默认安装。
   bbr              启用 BBR+FQ；内核或外部配置不允许时返回失败
   uninstall        卸载，需要 --yes；默认恢复本脚本管理的 BBR
 add 选项:
-  --protocol reality|xhttp-reality|xhttp-h3|xhttp-h23|hysteria2|tuic|anytls|argo|shadowsocks|socks5|anytls-reality
+  --protocol reality|xhttp-reality|xhttp-h3|hysteria2|tuic|anytls|argo|shadowsocks|socks5|anytls-reality
   --tag NAME --port 1..65535 --uuid UUID --password VALUE
   --password-file PATH（或环境变量 SB_PASSWORD）
   --sni DOMAIN                 指定 Reality 伪装域名或自签证书 SNI
@@ -6142,14 +6182,14 @@ Reality SNI 自动检测选项（reality / xhttp-reality / anytls-reality）:
   --sni-timeout 1..15          每次请求超时秒数，默认 5
                                具体地区先测本地机构，再测该地区全球通用站
                                短证书链优先、同组按耗时排名；--sni 跳过检测
-xhttp-reality（MiChongs sing-box：VLESS + XHTTP + Reality + Vision）:
+xhttp-reality（TCP）和 xhttp-h3（TLS，UDP）可共用同一端口，分别添加：
+  --flow none|xtls-rprx-vision|xtls-rprx-vision-udp443
+  Reality 默认 Vision、native、100-1000，H3 默认 none、none、off。
   --xhttp-mode auto|packet-up|stream-up|stream-one   默认 auto
-  --xhttp-path /PATH           默认随机；--padding N|MIN-MAX|off  默认 100-1000
-  --enc none|native|xorpub|random   VLESS Encryption，默认 native；none 关闭
+  --xhttp-path /PATH           默认随机；--padding N|MIN-MAX|off
+  --enc none|native|xorpub|random   VLESS Encryption；none 关闭
   --enc-auth x25519|mlkem768   enc 认证方式，默认 x25519（mlkem768 链接很长）
-  SNI 选项同 reality；list/links/delete 同时覆盖 sing-box 与 Xray 节点
-xhttp-h3（UDP）/ xhttp-h23（TCP+UDP，同端口，导出两条链接）:
-  --cert self|real --uuid UUID --xhttp-path /PATH --xhttp-mode MODE
+  Reality 的 SNI 选项同 reality，H3 可指定 --cert self|real 和 --uuid UUID。
 socks5（用户名为 tag）/ anytls-reality（SNI 选项同 reality）:
   --password-file PATH         不指定时随机生成密码
 其他 add 选项:
@@ -6188,7 +6228,7 @@ parse_cli() {
     CLI_FIREWALL=y CLI_EDGE="" CLI_STRATEGY="" CLI_RESTORE_BBR=1
     CLI_LINES=80 CLI_LOG_SOURCE=service
     CLI_HOP_PORTS="" CLI_HOP_INTERVAL=30 CLI_LINK_FORMAT=uri CLI_CORE=sing-box
-    CLI_XHTTP_PATH="" CLI_XHTTP_MODE=auto CLI_PADDING=100-1000 CLI_ENC_MODE=native CLI_ENC_AUTH=x25519
+    CLI_XHTTP_PATH="" CLI_XHTTP_MODE=auto CLI_PADDING="" CLI_ENC_MODE="" CLI_FLOW="" CLI_ENC_AUTH=x25519
     local option value
     local -a used_options=()
     while [ "$#" -gt 0 ]; do
@@ -6199,7 +6239,7 @@ parse_cli() {
             -y|--yes) ASSUME_YES=1 ;;
             --http01-ready) CLI_HTTP01_READY=1; used_options+=("$option") ;;
             --keep-bbr) CLI_RESTORE_BBR=0; used_options+=("$option") ;;
-            --protocol|--tag|--new-tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core|--xhttp-path|--xhttp-mode|--padding|--enc|--enc-auth)
+            --protocol|--tag|--new-tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core|--xhttp-path|--xhttp-mode|--flow|--padding|--enc|--enc-auth)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "选项 $option 缺少值。" 2
                 value="$1"; shift
                 [ -n "$value" ] || die "选项 $option 不能为空。" 2
@@ -6237,6 +6277,7 @@ parse_cli() {
                     --core) CLI_CORE="$value" ;;
                     --xhttp-path) CLI_XHTTP_PATH="$value" ;;
                     --xhttp-mode) CLI_XHTTP_MODE="$value" ;;
+                    --flow) CLI_FLOW="$value" ;;
                     --padding) CLI_PADDING="$value" ;;
                     --enc) CLI_ENC_MODE="$value" ;;
                     --enc-auth) CLI_ENC_AUTH="$value" ;;
@@ -6274,7 +6315,7 @@ parse_cli() {
                 case "$option" in --new-tag) CLI_EDIT=tag ;; --password-file) CLI_EDIT=pass ;; *) CLI_EDIT=${option#--} ;; esac ;;
             add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|uninstall:--keep-bbr) ;;
             logs:--lines|logs:--source|logs:--tag|logs:--core) ;;
-            update:--core|add:--xhttp-path|add:--xhttp-mode|add:--padding|add:--enc|add:--enc-auth|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
+            update:--core|add:--xhttp-path|add:--xhttp-mode|add:--flow|add:--padding|add:--enc|add:--enc-auth|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
             add:--sni-region|add:--sni-category|add:--sni-hosts|add:--sni-jobs|add:--sni-samples|add:--sni-timeout) ;;
             *) die "命令 $CLI_COMMAND 不接受选项 $option。" 2 ;;
         esac
@@ -6288,6 +6329,12 @@ parse_cli() {
     [[ "$CLI_HOP_INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$CLI_HOP_INTERVAL" -ge 5 ] && [ "$CLI_HOP_INTERVAL" -le 3600 ] || die '--hop-interval 必须为 5–3600 秒。' 2
     case "$CLI_LINK_FORMAT" in uri|mihomo|sing-box) ;; *) die '--format 只能为 uri、mihomo 或 sing-box。' 2 ;; esac
     case "$CLI_CORE" in sing-box|xray) ;; *) die '--core 只能为 sing-box 或 xray。' 2 ;; esac
+    if [ "$CLI_PROTOCOL" = xhttp-h3 ]; then
+        CLI_FLOW=${CLI_FLOW:-none} CLI_ENC_MODE=${CLI_ENC_MODE:-none} CLI_PADDING=${CLI_PADDING:-off}
+    else
+        CLI_FLOW=${CLI_FLOW:-xtls-rprx-vision} CLI_ENC_MODE=${CLI_ENC_MODE:-native} CLI_PADDING=${CLI_PADDING:-100-1000}
+    fi
+    case "$CLI_FLOW" in none|xtls-rprx-vision|xtls-rprx-vision-udp443) ;; *) die '--flow 只能为 none、xtls-rprx-vision 或 xtls-rprx-vision-udp443。' 2 ;; esac
     case "$CLI_XHTTP_MODE" in auto|packet-up|stream-up|stream-one) ;; *) die '--xhttp-mode 只能为 auto、packet-up、stream-up 或 stream-one。' 2 ;; esac
     case "$CLI_ENC_MODE" in none|native|xorpub|random) ;; *) die '--enc 只能为 none、native、xorpub 或 random。' 2 ;; esac
     case "$CLI_ENC_AUTH" in x25519|mlkem768) ;; *) die '--enc-auth 只能为 x25519 或 mlkem768。' 2 ;; esac
@@ -6344,7 +6391,6 @@ parse_cli() {
             reality|vless-reality) CLI_PROTOCOL_INDEX=1 ;;
             xhttp-reality|vless-xhttp) CLI_PROTOCOL_INDEX=7 ;;
             xhttp-h3) CLI_PROTOCOL_INDEX=8 ;;
-            xhttp-h23) CLI_PROTOCOL_INDEX=9 ;;
             socks5) CLI_PROTOCOL_INDEX=10 ;;
             anytls-reality) CLI_PROTOCOL_INDEX=11 ;;
             hysteria2|hy2) CLI_PROTOCOL_INDEX=2 ;;
@@ -6354,15 +6400,15 @@ parse_cli() {
                 [ -n "$CLI_DOMAIN" ] || die 'Argo 需要 --domain。' 2
                 valid_tunnel_token_format "$CLI_TUNNEL_TOKEN" || die 'Argo 需要完整 Tunnel Token（--tunnel-token-file 或 SB_TUNNEL_TOKEN）；不能使用隧道 ID、API Token 或 VLESS UUID。' 2 ;;
             shadowsocks|ss) CLI_PROTOCOL_INDEX=6 ;;
-            *) die 'add 需要 --protocol reality|xhttp-reality|xhttp-h3|xhttp-h23|hysteria2|tuic|anytls|argo|shadowsocks|socks5|anytls-reality。' 2 ;;
+            *) die 'add 需要 --protocol reality|xhttp-reality|xhttp-h3|hysteria2|tuic|anytls|argo|shadowsocks|socks5|anytls-reality。' 2 ;;
         esac
         for option in "${used_options[@]}"; do
             case "$CLI_PROTOCOL_INDEX:$option" in
-                8:--password*|9:--password*|10:--sni|10:--uuid|11:--uuid|10:--cert|11:--cert|10:--domain|11:--domain)
+                8:--password*|10:--sni|10:--uuid|11:--uuid|10:--cert|11:--cert|10:--domain|11:--domain)
                     die "$CLI_PROTOCOL 不接受 $option。" 2 ;;
             esac
             case "$option" in --sni-*) [[ "$CLI_PROTOCOL_INDEX" =~ ^([17]|11)$ ]] || die "$option 仅适用于 Reality。" 2 ;; esac
-            case "$option" in --xhttp-*) [[ "$CLI_PROTOCOL_INDEX" =~ ^[789]$ ]] || die "$option 仅适用于 XHTTP。" 2 ;; --padding|--enc|--enc-auth) [ "$CLI_PROTOCOL_INDEX" = 7 ] || die "$option 仅适用于 xhttp-reality。" 2 ;; esac
+            case "$option" in --xhttp-*|--flow|--padding|--enc|--enc-auth) [[ "$CLI_PROTOCOL_INDEX" =~ ^[78]$ ]] || die "$option 仅适用于 XHTTP。" 2 ;; esac
             case "$option" in --enc-auth) [ "$CLI_ENC_MODE" != none ] || die '--enc-auth 不能与 --enc none 同用。' 2 ;; esac
             case "$option" in --hop-*) [ "$CLI_PROTOCOL_INDEX" = 2 ] || die "$option 仅适用于 Hysteria2。" 2 ;; esac
         done
@@ -6374,7 +6420,7 @@ parse_cli() {
             get_ss_pass_valid "$CLI_METHOD" "$CLI_PASSWORD" || die 'Shadowsocks 密码不符合所选加密方式。' 2
         fi
     fi
-    if { [ "$CLI_COMMAND" = cert ] || [ "$CLI_EDIT" = cert ] || { [ "$CLI_COMMAND" = add ] && [[ "$CLI_PROTOCOL_INDEX" =~ ^[23489]$ ]]; }; } && [ "$CLI_CERT" = real ]; then
+    if { [ "$CLI_COMMAND" = cert ] || [ "$CLI_EDIT" = cert ] || { [ "$CLI_COMMAND" = add ] && [[ "$CLI_PROTOCOL_INDEX" =~ ^[2348]$ ]]; }; } && [ "$CLI_CERT" = real ]; then
         [ -n "$CLI_DOMAIN" ] || die '真实证书需要 --domain。' 2
         if [ "$CLI_VALIDATION" = http ]; then
             [ "$CLI_HTTP01_READY" = 1 ] || die 'HTTP-01 需要 --http01-ready，并保证公网 80/TCP 长期可达。' 2
@@ -6667,7 +6713,7 @@ kns_xray_secrets_save() {
 kns_mi_encryption() {
     if [ "$2" = none ]; then printf 'none\n'; return; fi
     local enc
-    enc=$(awk -F"'" -v key="VLESS_ENC_$1=" '$1==key {print $2}' "$SECRETS_FILE") || return 1
+    enc=$(awk -F"'" -v key="${3:-VLESS}_ENC_$1=" '$1==key {print $2}' "$SECRETS_FILE") || return 1
     [[ $enc == mlkem768x25519plus.* && ${enc%.*.*} == "${2%.*.*}" ]] || return 1
     printf '%s\n' "$enc"
 }
@@ -7316,7 +7362,7 @@ kns_anytls_reality_material() {
 # Extend the sing-box Reality inbound, retaining the KNS XHTTP callback format.
 kns_mi_xhttp() {
     /usr/local/lib/onebox/sing-box version | grep -w with_xhttp >/dev/null || { echo '当前内核不支持 XHTTP，请先升级到 MiChongs。' >&2; return 1; }
-    local path="$KNS_XHTTP_PATH" pad="$KNS_PADDING" dec=none enc=none auth=x25519 keys idx=1
+    local path="$KNS_XHTTP_PATH" pad="$KNS_PADDING" dec=none enc=none auth=x25519
     [ -n "$path" ] || path=$(kns_previous_value vless-xhttp '.inbound.transport.path' || :)
     [ -n "$path" ] || path="/$(/usr/local/lib/onebox/sing-box generate rand --hex 4)" || return 1
     [ "$pad" != off ] || pad=''
@@ -7325,13 +7371,7 @@ kns_mi_xhttp() {
         enc=$(kns_previous_value vless-xhttp '.client.encryption' || :)
         [ "${#enc}" -le 500 ] || auth=mlkem768
         if [[ $dec != mlkem768x25519plus.${KNS_ENC_MODE}.* || $enc != mlkem768x25519plus.${KNS_ENC_MODE}.* || $auth != "$KNS_ENC_AUTH" ]]; then
-            keys=$(/usr/local/lib/onebox/sing-box generate vless-encryption) || return 1
-            [ "$KNS_ENC_AUTH" != mlkem768 ] || idx=2
-            dec=$(awk -F'"' -v i="$idx" '$2=="decryption" && ++n==i {print $4}' <<< "$keys")
-            enc=$(awk -F'"' -v i="$idx" '$2=="encryption" && ++n==i {print $4}' <<< "$keys")
-            [[ $dec == mlkem768x25519plus.native.* && $enc == mlkem768x25519plus.native.* ]] || return 1
-            dec=${dec/.native./.${KNS_ENC_MODE}.}
-            enc=${enc/.native./.${KNS_ENC_MODE}.}
+            mi_generate_encryption "$KNS_ENC_MODE" "$KNS_ENC_AUTH" || return 1
         fi
     fi
     KNS_INBOUND=$(jq -c --arg path "$path" --arg mode "$KNS_XHTTP_MODE" --arg pad "$pad" --arg dec "$dec" '
@@ -8309,7 +8349,9 @@ cli_dispatch() {
                     local node protocol
                     node=$(menu_node_snapshot "$CLI_TAG") || return 1
                     protocol=$(jq -r "$JQ_NODE"'node_label' <<< "$node") || return 1
+                    if jq -e '.transport.type=="xhttp" and .tls.reality.enabled' <<< "$node" >/dev/null; then protocol=xhttp-reality; fi
                     case "$protocol:$CLI_EDIT" in
+                        xhttp-reality:uuid|xhttp-reality:sni|xhttp-reality:port|xhttp-reality:tag) ;;
                         xhttp-h3:uuid|xhttp-h23:uuid|xhttp-h3:cert|xhttp-h23:cert|socks5:pass|anytls-reality:pass|anytls-reality:sni) ;;
                         xhttp-h3:port|xhttp-h23:port|socks5:port|anytls-reality:port) ;;
                         xhttp-h3:tag|xhttp-h23:tag|socks5:tag|anytls-reality:tag) ;;

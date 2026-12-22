@@ -31,7 +31,8 @@ test('only rejects conflicting transports; checks tags, ports and hopping', () =
   assert.match(generate(c),/--port 443.*--port 443/);
   for (const port of ['0','-1','01','65536','1e3','22;id'])
     assert.throws(()=>generate({...c,'port-reality':port}),/端口/);
-  assert.throws(()=>generate({...c,'xhttp-h23':true,'port-xhttp-h23':'443'}),/冲突/);
+  for (const id of ['xhttp-reality','xhttp-h3','shadowsocks'])
+    assert.throws(()=>generate({...c,[id]:true,['port-'+id]:'443'}),/冲突/);
   assert.throws(()=>generate({...c,'tag-hysteria2':'reality'}),/重名/);
   assert.throws(()=>generate({...c,'hop-ports':'400-500'}),/冲突/);
   assert.throws(()=>generate({...c,'hop-ports':'500-400'}),/跳跃/);
@@ -48,13 +49,13 @@ test('SOCKS5 username, secret path quoted literally, plaintext excluded', () => 
 });
 
 test('TLS, SNI and protocol options stay scoped',()=>{
-  const c={'xhttp-h3':true,'xhttp-h23':true,'anytls-reality':true,'xhttp-reality':true,cert:'real',domain:'demo.example',validation:'http',sni:'www.example.org',enc:'none','enc-auth':'mlkem768'};
+  const c={'xhttp-h3':true,anytls:true,'anytls-reality':true,'xhttp-reality':true,cert:'real',domain:'demo.example',validation:'http',sni:'www.example.org','enc-xhttp-reality':'none','enc-auth-xhttp-reality':'mlkem768'};
   assert.throws(()=>generate(c),/80/);
   const cmd=generate({...c,'http01-ready':true});
   assert.equal(cmd.match(/--cert real --domain demo.example --validation http --http01-ready/g).length,2);
   assert.equal(cmd.match(/--sni www.example.org/g).length,2);
   assert.doesNotMatch(cmd,/--enc-auth/);
-  assert.equal(cmd.match(/--enc none/g).length,1);
+  assert.equal(cmd.match(/--enc none/g).length,2);
   assert.doesNotMatch(generate({'anytls-reality':true}),/--sni/);
   assert.match(generate({tuic:true,cert:'real',domain:c.domain,'cf-token-file':'/root/cf'}),/--cf-token-file \/root\/cf/);
   assert.throws(()=>generate({argo:true}),/Argo/);
@@ -65,7 +66,7 @@ test('CLI constraints, only handles UUID locally at the SSH prompt',()=>{
   assert.match(generate(c),/read .*--sni-region hk .*--sni-jobs 8 .*--uuid "\$uuid"/);
   assert.throws(()=>generate({...c,sni:'x;id'}),/SNI/);
   assert.throws(()=>generate({...c,'sni-jobs':'17'}),/并发/);
-  assert.throws(()=>generate({'xhttp-reality':true,padding:'100-20'}),/填充/);
+  assert.throws(()=>generate({'xhttp-reality':true,'padding-xhttp-reality':'100-20'}),/填充/);
   assert.match(generate({shadowsocks:true,method:'aes-256-gcm'}),/--method aes-256-gcm/);
 });
 
@@ -98,21 +99,50 @@ test('select, edit, invalidate, copy, restore, reset', {skip:!JSDOM},async()=>{
   w.close();
 });
 
-test('H3 and H23 accept XHTTP mode and path but not Reality padding',()=>{
-  const cmd=generate({'xhttp-h3':true,'xhttp-h23':true,'xhttp-path':'/abc','xhttp-mode':'packet-up',padding:'off'});
-  assert.equal(cmd.match(/--xhttp-mode packet-up --xhttp-path \/abc/g)?.length,2);
-  assert.doesNotMatch(cmd,/--padding/);
+const pair={'xhttp-reality':true,'xhttp-h3':true,'port-xhttp-reality':'443','port-xhttp-h3':'443'};
+const fields={
+  'xhttp-mode-xhttp-reality':'stream-up','xhttp-path-xhttp-reality':'/r',
+  'flow-xhttp-reality':'xtls-rprx-vision','enc-xhttp-reality':'xorpub','enc-auth-xhttp-reality':'x25519','padding-xhttp-reality':'128',
+  'xhttp-mode-xhttp-h3':'packet-up','xhttp-path-xhttp-h3':'/h',
+  'flow-xhttp-h3':'xtls-rprx-vision-udp443','enc-xhttp-h3':'random','enc-auth-xhttp-h3':'mlkem768','padding-xhttp-h3':'10-50'
+};
+test('XHTTP shares port across transports only, with independent defaults and options',()=>{
+  assert.throws(()=>generate({'xhttp-h23':true}),/选择/);
+  const defaults=generate(pair).split(' && ');
+  assert.match(defaults.at(-2),/--port 443$/);
+  assert.match(defaults.at(-1),/--port 443 --cert self --flow none --enc none --padding off\)$/);
+  const cmds=generate({...pair,...fields}).split(' && ');
+  assert.match(cmds.at(-2),/--xhttp-mode stream-up --xhttp-path \/r --flow xtls-rprx-vision --enc xorpub --enc-auth x25519 --padding 128$/);
+  assert.match(cmds.at(-1),/--xhttp-mode packet-up --xhttp-path \/h --flow xtls-rprx-vision-udp443 --enc random --enc-auth mlkem768 --padding 10-50\)$/);
+  for(const id of ['xhttp-reality','xhttp-h3']) {
+    assert.throws(()=>generate({...pair,['padding-'+id]:'9-1'}),/填充/);
+    assert.throws(()=>generate({...pair,['xhttp-path-'+id]:'bad'}),/路径/);
+    assert.throws(()=>generate({...pair,['flow-'+id]:'bad'}),/流控/);
+  }
+});
+test('restore both cards independently and reject retired commands',{skip:!JSDOM},()=>{
+  const {window:w}=new JSDOM(fs.readFileSync(file,'utf8'),{runScripts:'dangerously'});
+  const el=id=>w.document.getElementById(id);
+  assert.equal(el('xhttp-h23'),null);
+  const cmd=generate({...pair,...fields});
+  el('saved').value=cmd; el('restore').click();
+  assert.equal(el('output').value,cmd);
+  for(const [id,value] of Object.entries(fields)) assert.equal(el(id).value,value);
+  el('saved').value=generate({'xhttp-h3':true}).replaceAll('xhttp-h3','xhttp-h23').replace(' --flow none --enc none --padding off','');
+  el('restore').click(); assert.match(el('feedback').textContent,/无法识别/);
+  assert.equal(el('output').value,cmd);
+  w.close();
 });
 
 test('AnyTLS Reality shares auto-selection flags and validates the batch with the real CLI parser',()=>{
-  const cmd=generate({'anytls-reality':true,'sni-region':'jp',argo:true,tunnel:'demo.example','tunnel-token-file':'/dev/null',reality:true,'xhttp-reality':true,'xhttp-h3':true,'xhttp-h23':true,socks5:true,hysteria2:true,anytls:true,tuic:true,shadowsocks:true});
+  const cmd=generate({'anytls-reality':true,'sni-region':'jp',argo:true,tunnel:'demo.example','tunnel-token-file':'/dev/null',reality:true,...pair,...fields,socks5:true,hysteria2:true,anytls:true,tuic:true,shadowsocks:true});
   assert.equal(cmd.match(/--sni-region jp/g).length,3);
   const sh=`source ./install.sh || exit 1
     read_secret_file(){ printf -v "$2" %s "$(printf %064d 0)"; }
     curl(){ :; }; bash(){ shift; (parse_cli "$@" && echo "$3"); }; ${cmd}`;
   const out=spawnSync('bash',['-c',sh],{cwd:path.dirname(file),encoding:'utf8',env:{PATH:process.env.PATH}});
   assert.equal(out.status,0,out.stderr);
-  assert.equal(out.stdout.trim().split('\n').length,11);
+  assert.equal(out.stdout.trim().split('\n').length,10);
 });
 
 test('HTTP validation cannot reserve an occupied TCP port 80; UDP 80 is fine',()=>{

@@ -21,8 +21,8 @@ inspect() {
 }
 inspect vlpt reality "$1/port_vl_re" "$1/vlpt"
 inspect xhpt xhttp-reality "$1/port_xh" "$1/xhpt"
-inspect xupt xhttp-h3 "$1/port_xu"
-inspect xcpt xhttp-h23 "$1/port_xc"
+inspect xupt xhttp-h3 "$1/port_xu" "$1/xupt"
+inspect xcpt xhttp-h23 "$1/port_xc" "$1/xcpt"
 inspect anpt anytls "$1/port_an" "$1/anpt"
 inspect arpt anytls-reality "$1/port_ar" "$1/arpt"
 inspect hypt hysteria2 "$1/port_hy2" "$1/hypt"
