@@ -14,6 +14,14 @@
 
 </div>
 
+## 网页、容器和旧 SBX 迁移
+
+- [安装命令生成器](https://chrimast.github.io/onebox/)：下载仓库后可直接用浏览器打开。多选协议时只下载一次 `install.sh`，按顺序添加，遇错停止；已经创建的节点会保留。网页生成的命令从本仓库 main 分支下载脚本。
+- [容器部署与 Compose 示例](container/README.md) 使用同一份 OneBox 脚本。容器支持范围见部署说明。
+- [从 SBX 迁移](docs/sbx-migration.md)：先用 `bash tools/sbx-ports.sh` 盘点旧端口，在其他端口验证新节点后再切换。旧订阅地址和凭据不会自动迁移。
+
+新增 `xhttp-h3`（UDP）、`xhttp-h23`（同端口 TCP 和 UDP）、`socks5`（强制认证，用户名为节点名）和 `anytls-reality`。KNS 的 Reality SNI 留空时由节点优选，失败回退 `www.viewsonic.com`。
+
 ## ✨ 功能概览
 
 | 能力 | 说明 |

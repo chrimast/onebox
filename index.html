@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>OneBox · SSH 命令生成器</title>
+<style>
+:root{--bg:#f0f2f7;--paper:#fff;--ink:#0b1220;--quiet:#526477;--line:#ced9e0;--accent:#126f73;--wash:#e0f4f1;--error:#993c22;color-scheme:light}
+:root.dark{--bg:#0b1220;--paper:#152335;--ink:#ecf2f5;--quiet:#aec3d4;--line:#3d5163;--accent:#71dcd1;--wash:#123c43;--error:#ffb299;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Noto Sans SC",system-ui,sans-serif}
+main{width:min(1120px,94%);margin:0 auto 50px}
+header,nav,.bar,.pick,label:has([type=checkbox]){display:flex;align-items:center;gap:10px}
+header,.bar{justify-content:space-between;flex-wrap:wrap}
+header{padding:22px 0}h1,h2,p{margin:0}h1{font-size:clamp(21px,3vw,30px);letter-spacing:-.03em}h1 b{color:var(--accent)}h2{font-size:18px}
+a,summary{color:var(--accent)}a{text-underline-offset:4px}nav{gap:16px}
+button,select,input,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:6px;padding:8px 10px;background:var(--paper)}
+input:not([type=checkbox]),textarea,select{display:block;width:100%;margin-top:4px}input::placeholder,textarea::placeholder{color:var(--quiet);opacity:.9}
+[type=checkbox]{accent-color:#127677;flex:none;width:19px;height:19px;margin:0;cursor:pointer}
+button,summary,select,label:has([type=checkbox]){cursor:pointer}button:hover:not(:disabled){border-color:var(--accent)}button:disabled{opacity:.5;cursor:not-allowed}
+:focus-visible{outline:3px solid #2ea896;outline-offset:2px}
+form{display:grid;grid-template-columns:1.1fr 1fr;gap:16px;align-items:start}
+section{background:var(--paper);padding:20px;border-radius:12px}section+section,#terminal{margin-top:16px}
+p,small,.hint{color:var(--quiet);font-size:14px}p{margin:6px 0 12px}small{font-size:12px;white-space:nowrap}
+.pick{padding:6px;border-left:4px solid transparent;border-bottom:1px solid var(--line)}.pick:has(:checked){border-left-color:var(--accent);background:var(--wash)}
+.pick label{flex:1;min-height:44px;font-weight:600}.pick input[inputmode]{width:85px;margin:0}.pick small{margin-left:auto}
+.fields,.actions{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr));margin:10px 0}.wide{grid-column:1/-1}
+.fields label{font-size:14px}.fields input,.fields select{font-size:15px}.fields label:has([type=checkbox]){padding:6px 0}
+summary{font-weight:600;padding:12px 0}details{border-top:1px solid var(--line)}details:last-child summary{padding-bottom:4px}
+.actions{grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:6px}.actions button{font-size:14px;padding:9px 4px}.danger,#notice.error{color:var(--error)}
+#terminal{background:#0b192a;color:#fff}#terminal p{color:#bbccda}#output{background:#12273e;color:#d3f7ef;font:14px/1.6 ui-monospace,monospace;padding:14px;border-color:#3d5163;resize:vertical;overflow-wrap:anywhere}
+#dock{display:flex;align-items:center;gap:10px;position:sticky;bottom:0;background:var(--paper);padding:12px 16px;border-top:1px solid var(--line)}
+#notice{flex:1;font-size:14px;overflow-wrap:anywhere}#copy{background:#126f73;border-color:transparent;color:white;font-weight:600;padding:10px 22px}#copy:hover{background:#125d62}
+[hidden]{display:none!important}
+@media(max-width:800px){form{display:block}form>section+div{margin-top:12px}section{padding:14px}header{padding:14px 0}nav{width:100%}nav button{margin-left:auto}input:not([type=checkbox]),.fields input,.fields select,select{font-size:16px}#dock{padding:8px 8px calc(8px + env(safe-area-inset-bottom));gap:6px}#copy{padding:10px;flex:none}#reset{flex:none}body{padding-bottom:32px}}
+@media(max-width:480px){.pick label{display:grid;grid-template-columns:auto 1fr;gap:0 8px;font-size:14px}.pick label input{grid-row:span 2}.pick small{margin-left:0}.pick input[inputmode]{width:74px}.fields{gap:9px}.pick{gap:4px}.fields label:has(select){grid-column:1/-1}#notice{font-size:13px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1><b>OneBox</b> SSH 命令生成器</h1>
+<nav><a href="https://github.com/chrimast/onebox">项目文档</a><a href="https://github.com/chrimast/onebox/tree/main/container/">容器部署</a><button id="theme">深色</button></nav></header>
+<noscript>请启用 JavaScript 生成命令。</noscript>
+<form id="config" autocomplete="off" spellcheck="false">
+<section><div class="bar"><h2>协议与端口</h2><span id="count"></span></div>
+<p>可多选，按下方顺序安装。端口留空随机分配，同号 TCP 和 UDP 可以共用。</p>
+<div id="nodes"></div>
+<p>名称只用英文字母、数字、下划线或短横线。密码默认随机生成。自定义密码请在服务器准备单行文件，权限设为 600。</p>
+</section>
+<div><section><h2>安装选项</h2>
+<div class="fields">
+<label>节点名称前缀<input id="prefix" placeholder="例如 hk"></label><label>下载工具<select id="downloader"><option>curl</option><option>wget</option></select></label>
+<label class="wide">分享地址（Argo 单独设置）<input id="address" placeholder="域名、IPv4 或 IPv6，默认自动获取"></label>
+<label>防火墙<select id="firewall"><option value="">自动放行所需端口</option><option value="skip">跳过，手动放行</option></select></label>
+<label>内核版本<input id="version" placeholder="默认 latest"></label>
+<label class="wide" data-show="uuid"><input type="checkbox" id="uuid">在 SSH 中输入共用 UUID（VLESS、TUIC 默认各自随机）</label>
+</div>
+<details open data-show="reality"><summary>Reality 伪装域名</summary>
+<label>SNI<input id="sni" placeholder="留空自动优选"></label>
+<details data-show="auto"><summary>自动优选参数</summary>
+<div class="fields">
+<label class="wide">候选域名（最多 16 个，空格或逗号分隔）<input id="sni-hosts" placeholder="留空使用内置列表"></label>
+<label data-show="filter">地区<select id="sni-region"><option value="">自动</option><option>all</option><option>global</option><option>us</option><option>eu</option><option>jp</option><option>hk</option><option>sg</option><option>tw</option><option>cn</option><option>au</option><option>kr</option></select></label>
+<label data-show="filter">分类<select id="sni-category"><option value="">全部</option><option>cdn</option><option>cloud</option><option>edu</option><option>cdn,cloud</option><option>cdn,edu</option><option>cloud,edu</option></select></label>
+<label>并发数<input id="sni-jobs" inputmode="numeric" placeholder="8"></label><label>采样次数<input id="sni-samples" inputmode="numeric" placeholder="3"></label><label>超时（秒）<input id="sni-timeout" inputmode="numeric" placeholder="5"></label>
+</div></details></details>
+<details open data-show="tls"><summary>TLS 证书</summary>
+<div class="fields"><label>证书类型<select id="cert"><option value="self">自签</option><option value="real">真实证书</option></select></label>
+<label data-show="self">自签 SNI<input id="selfSni" placeholder="www.python.org"></label>
+<label data-show="real">验证方式<select id="validation"><option value="dns">Cloudflare DNS</option><option value="http">HTTP-01</option></select></label>
+<label data-show="real" class="wide">证书域名<input id="domain" placeholder="node.example.com"></label>
+<label data-show="dns" class="wide">Cloudflare Token 文件路径<input id="cf-token-file" placeholder="/root/cf-token"></label>
+<label data-show="http" class="wide"><input type="checkbox" id="http01-ready">已确认公网 TCP 80 长期可达</label></div></details>
+<details data-show="xhttp"><summary>XHTTP 传输与加密</summary>
+<div class="fields"><label>传输模式<select id="xhttp-mode"><option value="">auto</option><option>packet-up</option><option>stream-up</option><option>stream-one</option></select></label>
+<label>路径<input id="xhttp-path" placeholder="随机 /path"></label><label data-show="xhttp-reality">填充范围<input id="padding" placeholder="100-1000 或 off"></label>
+<label data-show="xhttp-reality">加密<select id="enc"><option value="">native</option><option>none</option><option>xorpub</option><option>random</option></select></label>
+<label data-show="auth">认证<select id="enc-auth"><option value="">x25519</option><option>mlkem768</option></select></label></div></details>
+<details open data-show="hysteria2"><summary>Hysteria2 端口跳跃</summary><div class="fields"><label>UDP 范围<input id="hop-ports" placeholder="20000-30000"></label><label>间隔（秒）<input id="hop-interval" inputmode="numeric" placeholder="30"></label></div><p>留空关闭。启用需 nftables 和 NAT 权限，云安全组也要放行。</p></details>
+<details open data-show="shadowsocks"><summary>Shadowsocks 加密方式</summary><select aria-label="加密方式" id="method"><option>aes-128-gcm</option><option>aes-256-gcm</option><option>chacha20-ietf-poly1305</option><option>2022-blake3-aes-128-gcm</option><option>2022-blake3-aes-256-gcm</option><option>2022-blake3-chacha20-poly1305</option></select></details>
+<details open data-show="argo"><summary>Argo 隧道</summary><div class="fields"><label class="wide">隧道域名<input id="tunnel" placeholder="tunnel.example.com"></label><label class="wide">Tunnel Token 文件路径<input id="tunnel-token-file" placeholder="/root/tunnel-token"></label><label class="wide">优选地址<input id="edge" placeholder="默认隧道域名"></label></div></details>
+</section>
+<section><h2>已安装 OneBox？</h2><p>点选管理命令后复制。修改安装选项即可切回安装命令。</p>
+<div class="actions" id="shortcuts"></div>
+<details><summary>回填安装命令</summary><p>只接受本页生成的完整安装命令。请勿粘贴密码、Token 或分享链接。</p>
+<textarea id="saved" aria-label="待回填命令" rows="3" placeholder="粘贴安装命令" autocomplete="off"></textarea><button type="button" id="restore">回填设置</button><p role="status" id="feedback"></p></details>
+</section></div></form>
+<section id="terminal"><h2 id="title">安装命令</h2><p id="help"></p>
+<textarea id="output" aria-label="SSH 命令" readonly spellcheck="false" rows="6"></textarea></section>
+<div id="dock"><span id="notice" role="status"></span><button id="reset">重置</button><button id="copy" disabled>复制命令</button></div>
+</main>
+<script id="generator">
+'use strict';
+const protocols = {
+  reality:['VLESS Vision · Reality','TCP','reality'],
+  'xhttp-reality':['VLESS XHTTP · Reality','TCP','reality xhttp'],
+  'xhttp-h3':['VLESS XHTTP · H3','UDP','tls xhttp'],
+  'xhttp-h23':['VLESS XHTTP · H2 + H3','TCP+UDP','tls xhttp'],
+  anytls:['AnyTLS','TCP','tls password'],
+  'anytls-reality':['AnyTLS · Reality','TCP','reality password'],
+  hysteria2:['Hysteria2','UDP','tls password'],
+  tuic:['TUIC','UDP','tls password'],
+  shadowsocks:['Shadowsocks','TCP+UDP','password'],
+  socks5:['SOCKS5','TCP','password'],
+  argo:['VLESS · Argo','本机 TCP','']
+};
+function check(ok, message) { if (!ok) throw new Error(message); }
+function quote(value) {
+  check(!/[\x00-\x1f\x7f]/.test(value), '请移除控制字符');
+  return /^[\w.:,/-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
+}
+function number(value, min, max, title) {
+  check(/^[1-9]\d*$/.test(value) && +value>=min && +value<=max, `${title}请填 ${min}–${max} 的整数`);
+}
+function host(value, label, ip=false) {
+  const valid = value && value.length<=253 && value.split('.').every(x=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(x));
+  check(valid || (ip && /^[a-f0-9:]{2,45}$/i.test(value) && value.includes(':')), `${label} 请填${ip?'地址或':''}域名，不含协议或路径`);
+}
+function realityHost(value) {
+  host(value,'Reality SNI');
+  check(!/(^|\.)(apple|icloud|mzstatic)\.com$/i.test(value),'Reality SNI 请换用非 Apple 域名');
+}
+function generate(c) {
+  const commands = [], tags = new Set(), ports = new Map();
+  let low, high, http=false, prompt='';
+  if (c.hysteria2 && c['hop-ports']) {
+    const range = c['hop-ports'].split('-');
+    [low,high] = range.map(Number);
+    check(range.length===2 && low<high, '跳跃范围请填起始端口-结束端口，前小后大');
+    range.forEach(p=>number(p,1,65535,'跳跃端口'));
+    if (c['hop-interval']) number(c['hop-interval'],5,3600,'跳跃间隔');
+  }
+  for (const [id,[name,net,features]] of Object.entries(protocols)) {
+    if (!c[id]) continue;
+    const tag = c['tag-'+id] || (c.prefix ? c.prefix+'-' : '') + id;
+    check(/^[\w-]+$/.test(tag) && !tag.startsWith('--'), `${name} 名称只能用英文、数字、下划线、短横线，不能以 -- 开头`);
+    check(!tags.has(tag), `${name} 与其他节点重名`);
+    tags.add(tag);
+    const args = ['bash "$f" add --protocol',id,'--tag',tag];
+    function add(key, value=c[key]) {
+      if (!value) return;
+      if (key.endsWith('-file')) check(value.startsWith('/'), `${name} 请填服务器文件绝对路径，不要输入密钥`);
+      args.push('--'+key,quote(value));
+    }
+    const port = c['port-'+id];
+    if (port) {
+      number(port,1,65535,name+' 端口');
+      for (const network of net.match(/TCP|UDP/g)) {
+        const key = network+'/'+port;
+        check(!ports.has(key), `${name} 与 ${ports.get(key)} 的 ${key} 端口冲突`);
+        check(!(network==='UDP' && +port>=low && +port<=high), `${name} 的 UDP 端口与跳跃范围冲突`);
+        ports.set(key,name);
+      }
+      add('port',port);
+    }
+    if (features.includes('password')) add('password-file', c['password-'+id] || '');
+    if (id==='hysteria2' && low) { add('hop-ports'); add('hop-interval'); }
+    if (features.includes('reality')) {
+      if (c.sni) { realityHost(c.sni); add('sni'); }
+      else {
+        if (c['sni-hosts']) {
+          const hosts=c['sni-hosts'].split(/[, ]+/);
+          check(hosts.length<=16,'SNI 最多填 16 个域名');
+          hosts.forEach(realityHost);
+          add('sni-hosts');
+        } else { add('sni-region'); add('sni-category'); }
+        for (const [key,max,label] of [['sni-jobs',16,'并发'],['sni-samples',5,'采样'],['sni-timeout',15,'超时']]) {
+          if (c[key]) { number(c[key],1,max,label); add(key); }
+        }
+      }
+    }
+    if (features.includes('tls')) {
+      add('cert',c.cert || 'self');
+      if (c.cert==='real') {
+        host(c.domain,'证书'); add('domain'); add('validation',c.validation || 'dns');
+        if (c.validation==='http') {
+          check(c['http01-ready'],'请确认公网 TCP 80 长期可达');
+          http=true; args.push('--http01-ready');
+        } else {
+          check(c['cf-token-file'],'请填 Cloudflare Token 文件路径'); add('cf-token-file');
+        }
+      } else if (c.selfSni) { host(c.selfSni,'自签 SNI'); add('sni',c.selfSni); }
+    }
+    if (features.includes('xhttp')) {
+      check(!c['xhttp-path'] || /^\/[A-Za-z0-9._~/-]{0,126}$/.test(c['xhttp-path']),'XHTTP 路径请以 / 开头，最多 127 字符');
+      add('xhttp-mode'); add('xhttp-path');
+    }
+    if (id==='xhttp-reality') {
+      if (c.padding && c.padding!=='off') {
+        const m=c.padding.match(/^(\d{1,5})(?:-(\d{1,5}))?$/);
+        check(m && (!m[2] || +m[1]<=+m[2]),'填充请用 N、MIN-MAX 或 off');
+      }
+      add('padding'); add('enc');
+      if (c.enc!=='none') add('enc-auth');
+    }
+    if (id==='argo') {
+      host(c.tunnel,'Argo'); add('domain',c.tunnel);
+      check(c['tunnel-token-file'],'请填 Argo Tunnel Token 文件路径'); add('tunnel-token-file');
+      if (c.edge) { host(c.edge,'Argo 优选地址',true); add('edge'); }
+    } else if (c.address) { host(c.address,'分享地址',true); add('address'); }
+    if (id==='shadowsocks') add('method');
+    if (c.version) {
+      check(/^(latest|v?\d+\.\d+\.\d+([.-][a-zA-Z0-9.-]+)?)$/.test(c.version),'内核版本请填 x.y.z 或 latest');
+      add('version');
+    }
+    add('firewall');
+    if (c.uuid && (name.startsWith('VLESS') || id==='tuic')) {
+      prompt=`read -rs -p 'UUID: ' uuid && printf '\\n' && `;
+      args.push('--uuid "$uuid"');
+    }
+    commands.push(args.join(' '));
+  }
+  check(!(http && ports.has('TCP/80')),'HTTP-01 验证需要保留 TCP 80，请修改监听端口');
+  check(commands.length,'请先选择协议');
+  const url='https://raw.githubusercontent.com/chrimast/onebox/main/install.sh';
+  const download = c.downloader==='wget' ? `wget ${url} -O "$f"` : `curl -fsSL ${url} -o "$f"`;
+  return `(${prompt}f=$(mktemp) && trap 'rm -f -- "$f"' EXIT && ${download} && ${commands.join(' && ')})`;
+}
+</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const form=$('config');
+for (const [id,[name,net,features]] of Object.entries(protocols)) {
+  $('nodes').insertAdjacentHTML('beforeend',`
+    <div class="pick"><label><input type="checkbox" id="${id}" ${id==='reality'?'checked':''}>${name}<small>${net}</small></label>
+      <input aria-label="${name} 端口" id="port-${id}" inputmode="numeric" placeholder="随机"></div>
+    <div class="fields" data-show="selected-${id}">
+      <label class="${features.includes('password')?'':'wide'}">${id==='socks5'?'用户名（节点名）':'节点名称'}<input id="tag-${id}"></label>
+      ${features.includes('password')?`<label>密码文件路径<input id="password-${id}" placeholder="默认随机密码"></label>`:''}
+      ${id==='socks5'?'<p class="wide">SOCKS5 本身不加密，请限制访问来源。</p>':''}
+    </div>`);
+}
+const actions={
+  '管理菜单':'onebox menu','节点列表':'onebox list','分享链接':'onebox links','服务状态':'onebox status',
+  '配置检查':'onebox check','一键体检':'onebox doctor','服务日志':'onebox logs','安装日志':'onebox logs --source install',
+  '启动':'onebox start','重启':'onebox restart','停止':'onebox stop','升级内核':'onebox update',
+  '更新脚本':'onebox update-script','更新 Xray':'onebox update --core xray','启用 BBR':'onebox bbr',
+  '自动出站':'onebox outbound --strategy auto','IPv4 出站':'onebox outbound --strategy ipv4_only','IPv6 出站':'onebox outbound --strategy ipv6_only',
+  '卸载 OneBox':'onebox uninstall --yes'
+};
+for (const [label,cmd] of Object.entries(actions)) {
+  const b=document.createElement('button');
+  b.type='button'; b.dataset.command=cmd; b.textContent=label; b.title=cmd;
+  if (cmd.includes('uninstall')) b.className='danger';
+  b.onclick=()=>{
+    display(cmd,label,cmd.includes('uninstall')?'执行后直接卸载，请先备份节点配置。':cmd==='onebox links'?'输出包含凭据，请勿公开。':'在已安装 OneBox 的服务器上以 root 执行。');
+    $('terminal').scrollIntoView?.({block:'nearest'});
+  };
+  $('shortcuts').append(b);
+}
+function display(command,title,help,error='') {
+  $('title').textContent=title;
+  $('help').textContent=help;
+  $('output').value=command;
+  $('copy').disabled=!command;
+  $('notice').textContent=error || (title==='安装命令' ? $('count').textContent : title);
+  $('notice').classList.toggle('error',!!error || command.includes('uninstall'));
+}
+function render() {
+  const c={};
+  for (const field of form.querySelectorAll('input,select')) c[field.id]=field.type==='checkbox'?field.checked:field.value.trim();
+  const selected=Object.keys(protocols).filter(id=>c[id]);
+  $('count').textContent=`已选 ${selected.length} 个协议`;
+  const show={auto:!c.sni,filter:!c['sni-hosts'],auth:c['xhttp-reality'] && c.enc!=='none',
+    real:c.cert==='real',self:c.cert==='self',dns:c.cert==='real'&&c.validation==='dns',http:c.cert==='real'&&c.validation==='http'};
+  for (const id of selected) {
+    show[id]=show['selected-'+id]=true;
+    for (const key of protocols[id][2].split(' ')) show[key]=true;
+    if (protocols[id][0].startsWith('VLESS') || id==='tuic') show.uuid=true;
+    $('tag-'+id).placeholder=(c.prefix?c.prefix+'-':'')+id;
+  }
+  for (const field of form.querySelectorAll('[data-show]')) field.hidden=!show[field.dataset.show];
+  $('hop-interval').disabled=!c['hop-ports'];
+  const help='以 root 粘贴到服务器 Bash。脚本只下载一次，失败即停，已添加的节点会保留。命令在本页生成，不上传配置。';
+  let cmd='',error='';
+  try { cmd=generate(c); } catch(e) { error=e.message; }
+  display(cmd,'安装命令',help,error);
+}
+// Parse only our own generated syntax. Never evaluate a pasted command.
+function parseSaved(text) {
+  const c={downloader:text.includes(' && wget ')?'wget':'curl',uuid:text.startsWith('(read ')};
+  const chunks=text.slice(0,-1).split(' && bash "$f" add --protocol ');
+  chunks.shift();
+  for (const chunk of chunks) {
+    const id=chunk.split(' ')[0];
+    check(Object.hasOwn(protocols,id),'未知协议');
+    c[id]=true;
+    const pairs=/ --([a-z0-9-]+)(?: ('(?:[^']|'\\'')*'|"\$uuid"|(?!--)[\w.,:/-]+))?/g;
+    for (const [,key,raw] of chunk.matchAll(pairs)) {
+      const value=raw?.startsWith("'")?raw.slice(1,-1).replaceAll("'\\''","'"):raw;
+      if (key==='uuid') continue;
+      let field=key;
+      if (key==='port'||key==='tag') field=key+'-'+id;
+      if (key==='password-file') field='password-'+id;
+      if (key==='domain' && id==='argo') field='tunnel';
+      if (key==='sni' && protocols[id][2].includes('tls')) field='selfSni';
+      check($(field) && $(field).form===form && field!=='saved','未知设置');
+      if ($(field).tagName==='SELECT') check([...$(field).options].some(o=>o.value===value),'未知选项');
+      c[field]=value ?? true;
+    }
+  }
+  check(generate(c)===text,'命令不完整');
+  return c;
+}
+$('restore').onclick=()=>{
+  let c;
+  try { c=parseSaved($('saved').value.trim()); }
+  catch { $('feedback').textContent='无法识别，请粘贴本页生成的完整安装命令。'; return; }
+  form.reset(); $('reality').checked=false;
+  for (const [key,value] of Object.entries(c)) {
+    if ($(key).type==='checkbox') $(key).checked=value;
+    else $(key).value=value;
+  }
+  render(); $('feedback').textContent='已回填，请核对设置。';
+};
+form.oninput=e=>{
+  if(e.target.id==='saved') return;
+  if(e.target.id.startsWith('port-') && e.target.value) $(e.target.id.slice(5)).checked=true;
+  render();
+};
+form.onsubmit=e=>e.preventDefault();
+$('reset').onclick=()=>{form.reset(); $('feedback').textContent=''; render();};
+$('copy').onclick=async()=>{
+  const text=$('output').value;
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); if ($('output').value===text) $('notice').textContent='已复制'; }
+  catch { $('output').focus(); $('output').select(); $('notice').textContent='已选中，请手动复制'; }
+};
+function theme(dark) {
+  document.documentElement.classList.toggle('dark',dark);
+  $('theme').textContent=dark?'浅色':'深色';
+}
+$('theme').onclick=()=>theme(!document.documentElement.classList.contains('dark'));
+theme(window.matchMedia?.('(prefers-color-scheme: dark)').matches || false);
+render();
+</script>
+</body>
+</html>

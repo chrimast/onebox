@@ -1,0 +1,33 @@
+services:
+  onebox:
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+    environment:
+      uuid: ${uuid:?请设置随机 uuid}
+      DOMAIN: ${DOMAIN:-127.0.0.1}
+      NAME: ${NAME:-OneBox}
+      PORT: "3000"
+      anpt: "18443"
+      hypt: "18444"
+      # WS: "1"
+      # sopt: "18445"
+      # xupt: "18446"
+      # xcpt: "18447"
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:18443:18443/tcp"
+      - "127.0.0.1:18444:18444/udp"
+      # - "127.0.0.1:18445:18445/tcp"
+      # - "127.0.0.1:18446:18446/udp"
+      # - "127.0.0.1:18447:18447/tcp"
+      # - "127.0.0.1:18447:18447/udp"
+    volumes:
+      - data:/etc/onebox
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+volumes:
+  data:

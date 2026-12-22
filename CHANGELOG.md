@@ -2,6 +2,10 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.21] - 2026-12-22
+
+- 新增网页命令生成器、容器入口和 SBX 迁移说明；支持 XHTTP H3、H23、SOCKS5 和 AnyTLS Reality。KNS 自动优选失败时回退至 www.viewsonic.com。
+
 ## [1.0.20] - 2026-12-22
 
 - 使用 MiChongs sing-box 安装和升级内核；新建 XHTTP Reality 节点支持 ENC、Vision 和 Padding，保留旧 Xray 管理。KNS 留空 SNI 时按节点出口地区优选，手动指定优先。

@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.20"
+ONEBOX_SCRIPT_VERSION="1.0.21"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -222,6 +222,8 @@ ask() {
         case "$__var" in
             proto_idx) __val="$CLI_PROTOCOL_INDEX" ;;
             PORT) __val="${CLI_PORT:-}" ;;
+            NEW_PORT) __val=$CLI_PORT ;;
+            NEW_TAG) __val=$CLI_NEW_TAG ;;
             input_tag) __val="${CLI_TAG:-}" ;;
             c_idx) case "$CLI_CERT" in self) __val=2 ;; real) __val=1 ;; esac ;;
             ARGO_TOKEN) __val="${CLI_TUNNEL_TOKEN:-}" ;;
@@ -443,33 +445,30 @@ check_port_in_xray_config() {
     jq -e --argjson p "$port" --arg ex "$exclude_tag" 'any(.inbounds[]?; .port == $p and .tag != $ex)' "$XRAY_CONFIG_FILE" >/dev/null 2>&1
 }
 
+# A reserved colon (not allowed in user tags) identifies the UDP half of H23.
+JQ_NODE='def h3: .type == "vless" and .transport.type == "xhttp" and .tls.alpn == ["h3"];
+  def child: h3 and (.tag | endswith(":h3"));
+  def member($t): .tag == $t or (child and .tag == ($t+":h3"));
+  def net: if h3 or .type == "hysteria2" or .type == "tuic" then "udp"
+    elif .type == "socks" or .type == "anytls" or .type == "vless" or .type == "trojan" or .type == "vmess" then "tcp" else "both" end;
+  def node_label: if h3 then "xhttp-h3"
+    elif .type == "vless" and .transport.type == "xhttp" and .tls.certificate_path then "xhttp-h23"
+    elif .type == "anytls" and .tls.reality.enabled then "anytls-reality"
+    elif .type == "socks" then "socks5" else .type end;'
+
+node_network() {
+    jq -er "$JQ_NODE"'if .transport.type == "ws" then "argo" elif node_label == "xhttp-h23" then "both" else net end' <<< "$1"
+}
+
 check_port_in_singbox_config() {
     local port="$1"
     local proto="${2:-both}"
     local exclude_tag="${3:-}"
     if [ "$proto" != tcp ] && hopping_port_reserved "$port"; then return 0; fi
     [ -f "$CONFIG_FILE" ] || return 1
-    local existing
-    existing=$(jq -r --argjson p "$port" --arg ex "$exclude_tag" '
-      .inbounds[]?
-      | select(.listen_port == $p and .tag != $ex)
-      | "\(.type)|\(if .transport.type == "ws" then "ws" else "" end)"
-    ' "$CONFIG_FILE" 2>/dev/null)
-    [ -z "$existing" ] && return 1
-    local e_type _e_ws e_proto
-    while IFS='|' read -r e_type _e_ws; do
-        [ -z "$e_type" ] && continue
-        case "$e_type" in
-            hysteria2|tuic) e_proto="udp" ;;
-            anytls|vless)   e_proto="tcp" ;;
-            shadowsocks)    e_proto="both" ;;
-            *)              e_proto="both" ;;
-        esac
-        if [ "$proto" = "both" ] || [ "$e_proto" = "both" ] || [ "$proto" = "$e_proto" ]; then
-            return 0
-        fi
-    done <<< "$existing"
-    return 1
+    jq -e --argjson p "$port" --arg ex "$exclude_tag" --arg proto "$proto" "$JQ_NODE"'
+      any(.inbounds[]?; .listen_port == $p and (member($ex) | not) and
+          ($proto == "both" or net == "both" or net == $proto))' "$CONFIG_FILE" >/dev/null
 }
 
 check_port() {
@@ -504,7 +503,7 @@ rand_port() {
 }
 
 url_encode() {
-    jq -rn --arg s "$1" '$s|@uri'
+    printf '%s' "$1" | jq -sRr '@uri'
 }
 
 wrap_ipv6() {
@@ -788,10 +787,10 @@ hopping_rules() (
     rows=''
     if [ "$state" != '{}' ]; then
         # Validate the complete desired state before changing any live rules.
-        rows=$(jq -er --argjson hops "$state" '
-          def udp: .type as $t | if $t == "hysteria2" or $t == "tuic" then true
+        rows=$(jq -er --argjson hops "$state" "$JQ_NODE"'
+          def udp: .type as $t | if h3 or $t == "hysteria2" or $t == "tuic" then true
             elif .network == "tcp" then false
-            elif (["vless","anytls","trojan","vmess"] | index($t)) != null then false else true end;
+            elif (["vless","anytls","trojan","vmess","socks"] | index($t)) != null then false else true end;
           .inbounds as $ins |
           [$hops | to_entries[] | .key as $tag | .value as $h |
             [$ins[] | select(.tag == $tag)] as $nodes |
@@ -1963,8 +1962,8 @@ wait_onebox_ready() {
     SB_OWNED_TEMP_FILES+=("$expected")
     sockets=$(mktemp "$CONFIG_DIR/.ready-sockets.XXXXXX") || return 1
     SB_OWNED_TEMP_FILES+=("$sockets")
-    if ! jq -r '.inbounds[] | select(.listen_port != null) |
-        if .type == "hysteria2" or .type == "tuic" or .network == "udp" then ["udp", .listen_port]
+    if ! jq -r "$JQ_NODE"'.inbounds[] | select(.listen_port != null) |
+        if h3 or .type == "hysteria2" or .type == "tuic" or .network == "udp" then ["udp", .listen_port]
         elif .type == "shadowsocks" and (.network // "") != "tcp" then
             ["tcp", .listen_port], ["udp", .listen_port]
         else ["tcp", .listen_port] end | @tsv' "$CONFIG_FILE" > "$expected"; then
@@ -2267,7 +2266,9 @@ reality_sni_candidates() {
 
 select_reality_sni_preset() {
     local preset_destination="$1" preset_choice preset_index
-    local -a preset_hosts=(www.sinet.ad.jp www.apache.org www.surf.nl www.php.net www.kernel.org)
+    local fallback=www.sinet.ad.jp
+    if [ "$preset_destination" = KNS_SNI ]; then fallback=www.viewsonic.com; fi
+    local -a preset_hosts=("$fallback" www.apache.org www.surf.nl www.php.net www.kernel.org)
     if [ "$NON_INTERACTIVE" = 1 ]; then
         printf '[提示] 使用第一个预设 SNI：%s（未经本机测速，请验证实际连接）。\n' "${preset_hosts[0]}" >&2
         printf -v "$preset_destination" '%s' "${preset_hosts[0]}"
@@ -3373,6 +3374,13 @@ get_uuid() {
     printf '%s\n' "$val"
 }
 
+socks_auth_valid() {
+    local LC_ALL=C
+    [[ -n "$1" && -n "$2" && ${#1} -le 255 && ${#2} -le 255 ]] || {
+        echo '[错误] SOCKS5 用户名和密码各须为 1–255 字节。' >&2; return 1
+    }
+}
+
 get_pass() {
     local val
     while true; do
@@ -3473,7 +3481,7 @@ read_all_tags() {
     local tmp
     tmp=$(mktemp "${TMPDIR:-/tmp}/onebox-tags.XXXXXX") || return 1
     SB_OWNED_TEMP_FILES+=("$tmp")
-    if ! jq -r '.inbounds[] | select(.tag != null and .tag != "dns-in") | .tag' "$CONFIG_FILE" > "$tmp"; then rm -f "$tmp"; return 1; fi
+    if ! jq -r "$JQ_NODE"'.inbounds[] | select(child | not) | select(.tag != null and .tag != "dns-in") | .tag' "$CONFIG_FILE" > "$tmp"; then rm -f "$tmp"; return 1; fi
     mapfile -t TAGS < "$tmp"
     rm -f "$tmp"
 }
@@ -3589,6 +3597,16 @@ build_share_url() {
                 local A_IP_URI
                 A_IP_URI=$(wrap_ipv6 "$A_IP")
                 printf '%s\n' "vless://${N_UUID}@${A_IP_URI}:443?encryption=none&security=tls&type=ws&host=${A_DOM}&path=%2Fargo&sni=${A_DOM}#${TAG}"
+            elif [ -n "$CERT_PATH" ]; then
+                [ -n "$CONN_ADDR" ] || return 1
+                local path mode alpn suffix=""
+                IFS=$'\t' read -r path mode alpn < <(jq -r --arg tag "$TAG" '.inbounds[] | select(.tag==$tag and .transport.type=="xhttp") | [.transport.path,.transport.mode,.tls.alpn[0]] | @tsv' "$CONFIG_FILE") || return 1
+                path=$(url_encode "$path") || return 1
+                while :; do
+                    printf '%s\n' "vless://${N_UUID}@${CONN_ADDR_URI}:${PORT}?encryption=none&security=tls${SNI_URL}&alpn=${alpn}&insecure=${CONN_INSECURE}&allowInsecure=${CONN_INSECURE}&type=xhttp&path=${path}&mode=${mode}#${TAG}${suffix}"
+                    [ "$alpn" = h2 ] || break
+                    alpn=h3 suffix=-h3
+                done
             fi
             ;;
         hysteria2)
@@ -3613,10 +3631,20 @@ build_share_url() {
             T_PASS_ENC=$(url_encode "$N_PASS")
             printf '%s\n' "tuic://${T_UUID_ENC}:${T_PASS_ENC}@${CONN_ADDR_URI}:${PORT}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&insecure=${CONN_INSECURE}&allowInsecure=${CONN_INSECURE}${SNI_URL}#${TAG}"
             ;;
+        socks)
+            [ -n "$CONN_ADDR" ] && socks_auth_valid "$TAG" "$N_PASS" || return 1
+            printf '%s\n' "socks5://${TAG}:$(url_encode "$N_PASS")@${CONN_ADDR_URI}:${PORT}#${TAG}"
+            ;;
         anytls)
             if [ -z "$CONN_ADDR" ]; then echo -e "${RED}[错误] [获取连接地址失败，无法生成 AnyTLS 链接]${PLAIN}" >&2; return 1; fi
             local AUTH_ENC
             AUTH_ENC=$(url_encode "$N_PASS")
+            if [ "$IS_REALITY" = 1 ]; then
+                local key="REALITY_PUB_${PORT}"
+                [ -n "${!key}" ] && [ -n "$SID" ] || return 1
+                printf '%s\n' "anytls://${AUTH_ENC}@${CONN_ADDR_URI}:${PORT}?security=reality&sni=${SNI}&fp=chrome&pbk=${!key}&sid=${SID}&type=tcp&headerType=none#${TAG}"
+                return
+            fi
             printf '%s\n' "anytls://${AUTH_ENC}@${CONN_ADDR_URI}:${PORT}?insecure=${CONN_INSECURE}&allowInsecure=${CONN_INSECURE}${SNI_URL}#${TAG}"
             ;;
         shadowsocks)
@@ -3688,6 +3716,9 @@ print_config_detail() {
                 echo -e "伪装域名 (sni)\t\t\t= $A_DOM"
                 echo -e "请求主机 (host)\t\t\t= $A_DOM"
                 echo -e "路径 (path)\t\t\t= /argo"
+            elif [ -n "$CERT_PATH" ]; then
+                printf '地址 = %s:%s\n传输 = XHTTP + TLS\nSNI = %s\n' "$(wrap_ipv6 "$CONN_ADDR")" "$PORT" "$SNI_VAL"
+                jq -r --arg tag "$TAG" "$JQ_NODE"'.inbounds[] | select(member($tag)) | "ALPN = \(.tls.alpn[0])  路径 = \(.transport.path)"' "$CONFIG_FILE"
             fi
             ;;
         hysteria2)
@@ -3719,15 +3750,23 @@ print_config_detail() {
             echo -e "拥塞控制算法 (congestion_control)= bbr"
             [ -n "$SNI_VAL" ] && echo -e "伪装域名 (sni)\t\t\t= $SNI_VAL"
             ;;
+        socks)
+            printf '地址 = %s:%s\n用户名 = %s\n' "$(wrap_ipv6 "$CONN_ADDR")" "$PORT" "$TAG"
+            ;;
         anytls)
             local CONN_ADDR_DISP="$CONN_ADDR"
             [[ "$CONN_ADDR_DISP" == *:* ]] && CONN_ADDR_DISP="[$CONN_ADDR_DISP]"
             echo -e "地址 (address)\t\t\t= ${CONN_ADDR_DISP:-[获取目标地址失败]}"
             echo -e "端口 (port)\t\t\t= $PORT"
             printf '密码 (password)\t\t\t= %s\n' "$N_PASS"
-            echo -e "传输层安全 (TLS)\t\t= tls"
-            echo -e "跳过证书验证 (allowInsecure)\t= $INSECURE_TEXT"
-            [ -n "$SNI_VAL" ] && echo -e "伪装域名 (sni)\t\t\t= $SNI_VAL"
+            if [ "$IS_REALITY" = 1 ]; then
+                local key="REALITY_PUB_${PORT}"
+                printf 'TLS = reality\nSNI = %s\n公钥 = %s\nShortId = %s\n' "$SNI" "${!key}" "$SID"
+            else
+                echo -e "传输层安全 (TLS)\t\t= tls"
+                echo -e "跳过证书验证 (allowInsecure)\t= $INSECURE_TEXT"
+                [ -n "$SNI_VAL" ] && echo -e "伪装域名 (sni)\t\t\t= $SNI_VAL"
+            fi
             ;;
         shadowsocks)
             local CONN_ADDR_DISP="$CONN_ADDR"
@@ -3747,7 +3786,7 @@ print_config_detail() {
         build_share_url "$TAG" "$IP"
     fi
 
-    if [ "$INSECURE_TEXT" == "true" ] && [ "$IS_REALITY" != "1" ] && [ "$IS_WS" != "1" ] && [ "$TYPE" != "shadowsocks" ]; then
+    if [ "$INSECURE_TEXT" == "true" ] && [ "$IS_REALITY" != "1" ] && [ "$IS_WS" != "1" ] && [ "$TYPE" != "shadowsocks" ] && [ "$TYPE" != socks ]; then
         echo -e "\n${YELLOW}警告! 此节点使用自签名证书，请确保客户端已开启「跳过证书验证」！${PLAIN}\n"
     fi
 }
@@ -3790,23 +3829,16 @@ warn_port_shared() {
     local port=$1 proto=$2 self_tag=$3
     [ -z "$proto" ] && return 1
     local other
-    other=$(jq -r --argjson p "$port" --arg self "${self_tag:-}" '
+    other=$(jq -r --argjson p "$port" --arg self "${self_tag:-}" "$JQ_NODE"'
       .inbounds[]
       | select(.listen_port == $p)
-      | select(.tag != $self)
-      | "\(.tag)|\(.type)|\(if .transport.type == "ws" then "ws" else "" end)"
+      | select(member($self) | not) | "\(.tag)|\(net)"
     ' "$CONFIG_FILE" 2>/dev/null)
     [ -z "$other" ] && return 1
 
-    local found=1
-    while IFS='|' read -r o_tag o_type _o_ws; do
+    local found=1 o_tag o_proto
+    while IFS='|' read -r o_tag o_proto; do
         [ -z "$o_tag" ] && continue
-        local o_proto=""
-        case "$o_type" in
-            hysteria2|tuic) o_proto="udp" ;;
-            anytls|vless)   o_proto="tcp" ;;
-            shadowsocks)    o_proto="both" ;;
-        esac
         if [ -n "$o_proto" ] && [ "$o_proto" != "both" ] && [ "$proto" != "both" ] && [ "$o_proto" != "$proto" ]; then
             echo -e "\n${YELLOW}提示: 端口 ${port} 已被节点 ${o_tag} 使用 (${o_proto^^})，本节点用的是 ${proto^^}。${PLAIN}"
             echo -e "${YELLOW}[提示] 内核允许 TCP/UDP 同号共存，但请确认防火墙与云服务商/NAT 端口映射${PLAIN}"
@@ -3829,14 +3861,37 @@ menu_add_node() {
         echo -e " 5) VLESS-Argo"
         echo -e " 6) Shadowsocks"
         echo -e " 7) VLESS-XHTTP-REALITY（MiChongs）"
+        echo ' 8) VLESS-XHTTP-H3（TLS，UDP）'
+        echo ' 9) VLESS-XHTTP-H23（TLS，TCP+UDP）'
+        echo '10) SOCKS5（TCP，用户名为节点名称，密码认证）'
+        echo '11) AnyTLS-REALITY'
         echo -e " 0) 返回\n"
-        ask "请选择 [0-7]: " proto_idx
+        ask "请选择 [0-11]: " proto_idx
         case "$proto_idx" in
             0) return 0 ;;
-            [1-7]) menu_action add "$proto_idx"; pause ;;
+            [1-9]|10|11) menu_action add "$proto_idx"; pause ;;
             *) echo -e "${RED}[错误] 输入错误，请重新选择！${PLAIN}"; sleep 1 ;;
         esac
     done
+}
+
+# CLI 和容器共用入站生成器；返回数组，H23 包含同端口的两个入站。
+socks_inbounds() {
+    socks_auth_valid "$1" "$4" || return 1
+    jq -cn --arg tag "$1" --arg addr "$2" --argjson p "$3" --rawfile pass <(printf '%s' "$4") '
+      [{type:"socks",tag:$tag,listen:$addr,listen_port:$p,users:[{username:$tag,password:$pass}]}]'
+}
+
+xhttp_tls_inbounds() {
+    local path="/${4}-xu"
+    [ "$5" != xhttp-h23 ] || path="/${4}-xc"
+    jq -cn --arg tag "$1" --arg addr "$2" --argjson p "$3" --rawfile uuid <(printf '%s' "$4") \
+      --arg proto "$5" --arg cert "$6" --arg key "$7" --arg mode "${8:-auto}" \
+      --rawfile path <(printf '%s' "${9:-$path}") '
+      {type:"vless",tag:$tag,listen:$addr,listen_port:$p,users:[{uuid:$uuid}],
+       tls:{enabled:true,certificate_path:$cert,key_path:$key,alpn:["h3"]},
+       transport:{type:"xhttp",path:$path,mode:$mode}} as $h3 |
+      if $proto=="xhttp-h23" then [($h3 | .tls.alpn=["h2","http/1.1"]), ($h3 | .tag += ":h3")] else [$h3] end'
 }
 
 add_config() {
@@ -3850,10 +3905,10 @@ add_config() {
 
         local f_proto=""
         local check_proto="tcp"
-        if [[ "$proto_idx" == "7" || "$proto_idx" == "1" || "$proto_idx" == "4" ]]; then f_proto="tcp"; check_proto="tcp"
-        elif [[ "$proto_idx" == "2" || "$proto_idx" == "3" ]]; then f_proto="udp"; check_proto="udp"
+        if [[ "$proto_idx" == "7" || "$proto_idx" == "1" || "$proto_idx" == "4" || "$proto_idx" == 10 || "$proto_idx" == 11 ]]; then f_proto="tcp"; check_proto="tcp"
+        elif [[ "$proto_idx" == "2" || "$proto_idx" == "3" || "$proto_idx" == "8" ]]; then f_proto="udp"; check_proto="udp"
         elif [ "$proto_idx" == "5" ]; then f_proto=""; check_proto="tcp"
-        elif [ "$proto_idx" == "6" ]; then f_proto="both"; check_proto="both"
+        elif [[ "$proto_idx" == 6 || "$proto_idx" == 9 ]]; then f_proto="both"; check_proto="both"
         fi
 
         while true; do
@@ -3880,6 +3935,10 @@ add_config() {
         case "$proto_idx" in
             1) DEF_TAG="vless-reality" ;;
             7) DEF_TAG="vless-xhttp" ;;
+            8) DEF_TAG=xhttp-h3 ;;
+            9) DEF_TAG=xhttp-h23 ;;
+            10) DEF_TAG=socks5 ;;
+            11) DEF_TAG=anytls-reality ;;
             2) DEF_TAG="hysteria2" ;;
             3) DEF_TAG="tuic" ;;
             4) DEF_TAG="anytls" ;;
@@ -3913,7 +3972,7 @@ add_config() {
         fi
 
         case "$proto_idx" in
-            2|3|4) prompt_cert_type || return 1 ;;
+            2|3|4|8|9) prompt_cert_type || return 1 ;;
         esac
         local hop_range="${CLI_HOP_PORTS:-}" hop_interval="${CLI_HOP_INTERVAL:-30}"
         if [ "$proto_idx" = 2 ] && [ "$NON_INTERACTIVE" = 0 ]; then
@@ -3954,6 +4013,33 @@ add_config() {
                 if [ "$jq_ok" = 1 ]; then
                     apply_jq_config '.inbounds += [$inbound]' --argjson inbound "$KNS_INBOUND" || jq_ok=0
                 fi
+                ;;
+            11)
+                local PASS SNI KNS_INBOUND KNS_CLIENT KNS_ALPN_EFFECTIVE PUB
+                local KNS_INSTANCE_FILE='' KNS_ALPN_JSON='[]' KNS_TAG="$TAG" KNS_LISTEN_ADDR=:: KNS_LISTEN_PORT="$PORT"
+                local KNS_HANDSHAKE_SERVER='' KNS_HANDSHAKE_PORT=443 KNS_SNI
+                PASS=$(get_pass) || return 1
+                resolve_reality_sni SNI || { restore_config_and_service; return 1; }
+                KNS_SNI=$SNI
+                kns_anytls_reality_material "$PASS" &&
+                PUB=$(jq -er '.tls.public_key' <<< "$KNS_CLIENT") &&
+                save_secret "REALITY_PUB_${PORT}" "$PUB" &&
+                apply_jq_config '.inbounds += [$inbound[0]]' --slurpfile inbound <(printf '%s' "$KNS_INBOUND") || jq_ok=0
+                ;;
+            10)
+                local PASS
+                PASS=$(get_pass) || return 1
+                local nodes
+                nodes=$(socks_inbounds "$TAG" :: "$PORT" "$PASS") || { restore_config_and_service; return 1; }
+                apply_jq_config '.inbounds += $nodes[0]' --slurpfile nodes <(printf '%s' "$nodes") || jq_ok=0
+                ;;
+            8|9)
+                local UUID nodes proto=xhttp-h3
+                UUID=$(get_uuid) || return 1
+                [ "$proto_idx" != 9 ] || proto=xhttp-h23
+                nodes=$(xhttp_tls_inbounds "$TAG" :: "$PORT" "$UUID" "$proto" "$SEL_CERT" "$SEL_KEY" \
+                    "${CLI_XHTTP_MODE:-}" "${CLI_XHTTP_PATH:-}") || { restore_config_and_service; return 1; }
+                apply_jq_config '.inbounds += $nodes[0]' --slurpfile nodes <(printf '%s' "$nodes") || jq_ok=0
                 ;;
             2)
                 local PASS
@@ -4159,12 +4245,14 @@ menu_edit_node() {
                 echo -e " 2) 更改端口"
                 echo -e " 3) 更改节点名称"
                 if [ "$IS_REALITY" = true ]; then echo -e " 4) 更改伪装域名"
-                elif [ "$IS_ARGO" = true ]; then echo -e " 4) 更改优选域名/IP"; fi
-            elif [[ "$TYPE" == "hysteria2" || "$TYPE" == "anytls" || "$TYPE" == "tuic" || "$TYPE" == "shadowsocks" ]]; then
+                elif [ "$IS_ARGO" = true ]; then echo -e " 4) 更改优选域名/IP"
+                else echo " 4) 更改证书类型 (域名/自签)"; fi
+            elif [[ "$TYPE" == "hysteria2" || "$TYPE" == "anytls" || "$TYPE" == "tuic" || "$TYPE" == "shadowsocks" || "$TYPE" == "socks" ]]; then
                 echo -e " 1) 更改主密钥/密码"
                 echo -e " 2) 更改端口"
                 echo -e " 3) 更改节点名称"
-                if [ "$TYPE" != "shadowsocks" ]; then echo -e " 4) 更改证书类型 (域名/自签)"; fi
+                if [ "$IS_REALITY" = true ]; then echo " 4) 更改伪装域名"
+                elif [[ "$TYPE" != shadowsocks && "$TYPE" != socks ]]; then echo -e " 4) 更改证书类型 (域名/自签)"; fi
                 if [ "$TYPE" = hysteria2 ]; then echo ' 5) 设置 / 关闭端口跳跃'; fi
             else
                 echo -e "${RED}[错误] 不支持修改的协议类型${PLAIN}"
@@ -4182,8 +4270,9 @@ menu_edit_node() {
                     3) action=tag ;;
                     4)
                         case "$TYPE:$IS_REALITY:$IS_ARGO" in
-                            vless:true:*) action=sni ;;
+                            vless:true:*|anytls:true:*) action=sni ;;
                             vless:false:true) action=argo_ip ;;
+                            vless:false:false) action=cert ;;
                             hysteria2:*|anytls:*|tuic:*) action=cert ;;
                         esac ;;
                     5) [ "$TYPE" != hysteria2 ] || action=hopping ;;
@@ -4245,14 +4334,15 @@ modify_config() {
                 fi
 
                 if [ "$action" == "uuid" ]; then
-                    if ! apply_jq_config '(.inbounds[] | select(.tag==$tag) | .users[0].uuid) = $auth' --arg tag "$TAG" --arg auth "$NEW_AUTH"; then
+                    if ! apply_jq_config "$JQ_NODE"'(.inbounds[] | select(member($tag)) | .users[0].uuid) = $auth' --arg tag "$TAG" --rawfile auth <(printf '%s' "$NEW_AUTH"); then
                         restore_config_and_service
                         return 1
                     fi
                 else
+                    if [ "$TYPE" = socks ]; then socks_auth_valid "$TAG" "$NEW_AUTH" || { restore_config_and_service; return 1; }; fi
                     local PASS_FILTER='(.inbounds[] | select(.tag==$tag) | .users[0].password) = $auth'
                     if [ "$TYPE" == "shadowsocks" ]; then PASS_FILTER='(.inbounds[] | select(.tag==$tag) | .password) = $auth'; fi
-                    if ! apply_jq_config "$PASS_FILTER" --arg tag "$TAG" --arg auth "$NEW_AUTH"; then
+                    if ! apply_jq_config "$PASS_FILTER" --arg tag "$TAG" --rawfile auth <(printf '%s' "$NEW_AUTH"); then
                         restore_config_and_service
                         return 1
                     fi
@@ -4268,7 +4358,7 @@ modify_config() {
 
             elif [ "$action" == "cert" ]; then
                 if [ -s "$SEL_CERT" ] && [ -s "$SEL_KEY" ]; then
-                    if ! apply_jq_config '(.inbounds[] | select(.tag==$tag) | .tls.certificate_path) = $cert | (.inbounds[] | select(.tag==$tag) | .tls.key_path) = $key' \
+                    if ! apply_jq_config "$JQ_NODE"'(.inbounds[] | select(member($tag)) | .tls.certificate_path) = $cert | (.inbounds[] | select(member($tag)) | .tls.key_path) = $key' \
                     --arg tag "$TAG" --arg cert "$SEL_CERT" --arg key "$SEL_KEY"; then
                         restore_config_and_service
                         return 1
@@ -4290,12 +4380,9 @@ modify_config() {
                 local f_proto=""
                 local check_proto="tcp"
                 local IS_ARGO=0
-                if [[ "$TYPE" == "vless" && "$(jq -r --arg tag "$TAG" '.inbounds[] | select(.tag==$tag) | .transport.type // empty' "$CONFIG_FILE")" != "ws" ]]; then f_proto="tcp"; check_proto="tcp"
-                elif [[ "$TYPE" == "vless" ]]; then f_proto=""; check_proto="tcp"; IS_ARGO=1
-                elif [[ "$TYPE" == "hysteria2" || "$TYPE" == "tuic" ]]; then f_proto="udp"; check_proto="udp"
-                elif [ "$TYPE" == "anytls" ]; then f_proto="tcp"; check_proto="tcp"
-                elif [ "$TYPE" == "shadowsocks" ]; then f_proto="both"; check_proto="both"
-                fi
+                f_proto=$(node_network "$node") || return 1
+                check_proto=$f_proto
+                if [ "$f_proto" = argo ]; then f_proto=""; check_proto=tcp; IS_ARGO=1; fi
 
                 if [ "$IS_ARGO" -eq 1 ]; then
                     echo -e "\n${YELLOW}注意: 这是 Argo 节点，入口由 Cloudflare Tunnel 提供。${PLAIN}"
@@ -4315,12 +4402,12 @@ modify_config() {
                     ask "请输入新端口 [默认随机]: " NEW_PORT
                     NEW_PORT=${NEW_PORT:-$(rand_port)}
                     if ! [[ "$NEW_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$NEW_PORT" -lt 1 ] || [ "$NEW_PORT" -gt 65535 ]; then echo -e "${RED}[错误] 错误输入!${PLAIN}"; continue; fi
-                    if [ "$NEW_PORT" != "$OLD_PORT" ] && check_port "$NEW_PORT" "$check_proto" "$TAG"; then echo -e "${RED}[错误] 端口占用!${PLAIN}"; continue; fi
+                    if [ "$NEW_PORT" != "$OLD_PORT" ] && check_port "$NEW_PORT" "$check_proto" "$TAG"; then echo -e "${RED}[错误] 端口占用!${PLAIN}"; if [ "$NON_INTERACTIVE" = 1 ]; then commit_config; return 1; fi; continue; fi
                     break
                 done
                 warn_port_shared "$NEW_PORT" "$check_proto" "$TAG"
 
-                if ! apply_jq_config '(.inbounds[] | select(.tag==$tag) | .listen_port) = $p' --arg tag "$TAG" --argjson p "$NEW_PORT"; then
+                if ! apply_jq_config "$JQ_NODE"'(.inbounds[] | select(member($tag)) | .listen_port) = $p' --arg tag "$TAG" --argjson p "$NEW_PORT"; then
                     restore_config_and_service
                     return 1
                 fi
@@ -4392,7 +4479,8 @@ modify_config() {
                     NEW_TAG=${NEW_TAG// /-}
                     if [ -z "$NEW_TAG" ]; then echo -e "${RED}[错误] 不能为空!${PLAIN}"; continue; fi
                     if ! [[ "$NEW_TAG" =~ ^[a-zA-Z0-9_-]+$ ]]; then echo -e "${RED}[错误] 错误：节点名称仅限字母、数字、短横线和下划线！${PLAIN}"; continue; fi
-                    if jq -e --arg tag "$NEW_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then echo -e "${RED}[错误] 名称已存在！${PLAIN}"; continue; fi
+                    if [ "$TYPE" = socks ]; then socks_auth_valid "$NEW_TAG" "$(jq -r '.users[0].password' <<< "$node")" || { commit_config; return 1; }; fi
+                    if jq -e --arg tag "$NEW_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then echo -e "${RED}[错误] 名称已存在！${PLAIN}"; if [ "$NON_INTERACTIVE" = 1 ]; then commit_config; return 1; fi; continue; fi
                     break
                 done
 
@@ -4400,7 +4488,9 @@ modify_config() {
                 IS_ARGO=$(jq -r --arg tag "$TAG" '[.inbounds[] | select(.tag==$tag) | .transport.type] | .[0] // ""' "$CONFIG_FILE" 2>/dev/null)
                 [ "$IS_ARGO" == "ws" ] && IS_ARGO=1 || IS_ARGO=0
 
-                if ! apply_jq_config '(.inbounds[] | select(.tag==$tag) | .tag) = $newtag' --arg tag "$TAG" --arg newtag "$NEW_TAG"; then
+                if ! apply_jq_config "$JQ_NODE"'(.inbounds[] | select(member($tag))) |=
+                  (if .type == "socks" then .users[0].username=$newtag else . end |
+                   .tag = (if .tag == $tag then $newtag else $newtag+":h3" end))' --arg tag "$TAG" --arg newtag "$NEW_TAG"; then
                     restore_config_and_service
                     return 1
                 fi
@@ -4462,13 +4552,12 @@ menu_delete_node() {
 
 del_config() {
         local TAG="${1:-$CLI_TAG}"
-        local TYPE
-        TYPE=$(jq -er --arg tag "$TAG" '.inbounds[] | select(.tag==$tag) | .type' "$CONFIG_FILE") || return 1
-        local PORT
-        PORT=$(jq -r --arg tag "$TAG" '.inbounds[] | select(.tag==$tag) | .listen_port' "$CONFIG_FILE")
-        local IS_ARGO
-        IS_ARGO=$(jq -r --arg tag "$TAG" '[.inbounds[] | select(.tag==$tag) | .transport.type] | .[0] // ""' "$CONFIG_FILE" 2>/dev/null)
-        [ "$IS_ARGO" == "ws" ] && IS_ARGO=1 || IS_ARGO=0
+        local TYPE PORT node f_proto IS_ARGO=0
+        node=$(menu_node_snapshot "$TAG") || return 1
+        PORT=$(jq -er '.listen_port' <<< "$node") || return 1
+        TYPE=$(jq -r 'if .tls.reality.enabled then "vless" else "" end' <<< "$node") || return 1
+        f_proto=$(node_network "$node") || return 1
+        if [ "$f_proto" = argo ]; then IS_ARGO=1; f_proto=""; fi
 
         backup_config || return 1
 
@@ -4478,7 +4567,7 @@ del_config() {
             return 1
         fi
 
-        if ! apply_jq_config 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$TAG"; then
+        if ! apply_jq_config "$JQ_NODE"'del(.inbounds[] | select(member($tag)))' --arg tag "$TAG"; then
             restore_config_and_service
             return 1
         fi
@@ -4510,12 +4599,6 @@ del_config() {
         fi
         commit_config || return 1
 
-        local f_proto=""
-        if [[ "$TYPE" == "vless" && "$IS_ARGO" -eq 0 ]]; then f_proto="tcp"
-        elif [[ "$TYPE" == "hysteria2" || "$TYPE" == "tuic" ]]; then f_proto="udp"
-        elif [ "$TYPE" == "anytls" ]; then f_proto="tcp"
-        elif [ "$TYPE" == "shadowsocks" ]; then f_proto="both"
-        fi
 
         if [ -n "$f_proto" ]; then
             if close_fw_port "$PORT" "$f_proto"; then
@@ -6026,6 +6109,7 @@ onebox -n 使用上述默认安装。
 命令:
   install          安装到 /usr/local/bin/onebox（可指定 --version）
   add              添加一个节点（自动安装缺少的依赖及内核）
+  edit --tag NAME  每次改一项：--port、--new-tag、--uuid、--password-file、--sni 或 --cert
   delete           删除节点，需要 --tag NAME --yes
   list | links     节点列表 / 分享链接（--tag 可筛选）
   hopping          设置已有 HY2 的端口跳跃：--tag NAME --hop-ports START-END|off
@@ -6041,13 +6125,13 @@ onebox -n 使用上述默认安装。
   bbr              启用 BBR+FQ；内核或外部配置不允许时返回失败
   uninstall        卸载，需要 --yes；默认恢复本脚本管理的 BBR
 add 选项:
-  --protocol reality|xhttp-reality|hysteria2|tuic|anytls|argo|shadowsocks
+  --protocol reality|xhttp-reality|xhttp-h3|xhttp-h23|hysteria2|tuic|anytls|argo|shadowsocks|socks5|anytls-reality
   --tag NAME --port 1..65535 --uuid UUID --password VALUE
   --password-file PATH（或环境变量 SB_PASSWORD）
   --sni DOMAIN                 指定 Reality 伪装域名或自签证书 SNI
                                Reality 无交互省略时自动优选，失败使用第一个预设
                                自签证书未指定时默认 www.python.org
-Reality SNI 自动检测选项（仅 add --protocol reality）:
+Reality SNI 自动检测选项（reality / xhttp-reality / anytls-reality）:
   --sni-region all|global|us|eu|jp|hk|sg|tw|cn|au|kr（省略时自动识别出口 IP 地区）
   --sni-category all|cdn,cloud,edu
                                默认 all；与地区筛选取交集，地区包含全球通用站
@@ -6064,6 +6148,10 @@ xhttp-reality（MiChongs sing-box：VLESS + XHTTP + Reality + Vision）:
   --enc none|native|xorpub|random   VLESS Encryption，默认 native；none 关闭
   --enc-auth x25519|mlkem768   enc 认证方式，默认 x25519（mlkem768 链接很长）
   SNI 选项同 reality；list/links/delete 同时覆盖 sing-box 与 Xray 节点
+xhttp-h3（UDP）/ xhttp-h23（TCP+UDP，同端口，导出两条链接）:
+  --cert self|real --uuid UUID --xhttp-path /PATH --xhttp-mode MODE
+socks5（用户名为 tag）/ anytls-reality（SNI 选项同 reality）:
+  --password-file PATH         不指定时随机生成密码
 其他 add 选项:
   --cert self|real             默认 self
   --method METHOD              SS 默认 aes-128-gcm
@@ -6091,7 +6179,7 @@ EOF
 }
 
 parse_cli() {
-    CLI_COMMAND="" CLI_PROTOCOL="" CLI_TAG="" CLI_PORT="" CLI_UUID=""
+    CLI_COMMAND="" CLI_PROTOCOL="" CLI_TAG="" CLI_NEW_TAG="" CLI_EDIT="" CLI_PORT="" CLI_UUID=""
     CLI_PASSWORD="${SB_PASSWORD:-}" CLI_TUNNEL_TOKEN="${SB_TUNNEL_TOKEN:-}"
     CLI_CERT=self CLI_METHOD=aes-128-gcm CLI_SNI="" CLI_DOMAIN=""
     CLI_SNI_REGION=all CLI_SNI_REGION_EXPLICIT=0 CLI_SNI_CATEGORIES=all CLI_SNI_HOSTS=""
@@ -6111,7 +6199,7 @@ parse_cli() {
             -y|--yes) ASSUME_YES=1 ;;
             --http01-ready) CLI_HTTP01_READY=1; used_options+=("$option") ;;
             --keep-bbr) CLI_RESTORE_BBR=0; used_options+=("$option") ;;
-            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core|--xhttp-path|--xhttp-mode|--padding|--enc|--enc-auth)
+            --protocol|--tag|--new-tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--core|--xhttp-path|--xhttp-mode|--padding|--enc|--enc-auth)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "选项 $option 缺少值。" 2
                 value="$1"; shift
                 [ -n "$value" ] || die "选项 $option 不能为空。" 2
@@ -6119,6 +6207,7 @@ parse_cli() {
                 case "$option" in
                     --protocol) CLI_PROTOCOL="$value" ;;
                     --tag) CLI_TAG="$value" ;;
+                    --new-tag) CLI_NEW_TAG="$value" ;;
                     --port) CLI_PORT="$value" ;;
                     --uuid) CLI_UUID="$value" ;;
                     --password) CLI_PASSWORD="$value" ;;
@@ -6175,10 +6264,14 @@ parse_cli() {
         [ -t 0 ] || die '交互菜单需要终端；无交互默认安装请使用 onebox -n。' 2
     fi
     [ "$CLI_COMMAND" = menu ] || NON_INTERACTIVE=1
-    case "$CLI_COMMAND" in install|add|hopping|delete|list|links|status|check|doctor|logs|start|stop|restart|update|update-script|cert|outbound|bbr|uninstall|menu) ;; *) die "未知命令：$CLI_COMMAND（使用 --help 查看用法）。" 2 ;; esac
+    case "$CLI_COMMAND" in install|add|edit|hopping|delete|list|links|status|check|doctor|logs|start|stop|restart|update|update-script|cert|outbound|bbr|uninstall|menu) ;; *) die "未知命令：$CLI_COMMAND（使用 --help 查看用法）。" 2 ;; esac
     # Reject irrelevant options rather than silently ignoring a typo in automation.
     for option in "${used_options[@]}"; do
         case "$CLI_COMMAND:$option" in
+            edit:--tag|edit:--domain|edit:--cf-token-file|edit:--validation|edit:--http01-ready|edit:--firewall) ;;
+            edit:--new-tag|edit:--port|edit:--uuid|edit:--password-file|edit:--sni|edit:--cert)
+                [ -z "$CLI_EDIT" ] || die 'edit 每次只能修改一项。' 2
+                case "$option" in --new-tag) CLI_EDIT=tag ;; --password-file) CLI_EDIT=pass ;; *) CLI_EDIT=${option#--} ;; esac ;;
             add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|uninstall:--keep-bbr) ;;
             logs:--lines|logs:--source|logs:--tag|logs:--core) ;;
             update:--core|add:--xhttp-path|add:--xhttp-mode|add:--padding|add:--enc|add:--enc-auth|add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
@@ -6239,6 +6332,10 @@ parse_cli() {
         [ "$ASSUME_YES" = 1 ] || die "$CLI_COMMAND 必须显式指定 --yes。" 2
     fi
     if [ "$CLI_COMMAND" = delete ]; then [ -n "$CLI_TAG" ] || die 'delete 需要 --tag。' 2; fi
+    if [ "$CLI_COMMAND" = edit ]; then
+        [ -n "$CLI_TAG" ] && [ -n "$CLI_EDIT" ] || die 'edit 需要 --tag 和一项修改。' 2
+        [ -z "$CLI_NEW_TAG" ] || [[ "$CLI_NEW_TAG" =~ ^[A-Za-z0-9_-]+$ ]] || die '新节点名格式错误。' 2
+    fi
     if [ "$CLI_COMMAND" = outbound ]; then
         case "$CLI_STRATEGY" in auto|ipv4_only|ipv6_only) ;; *) die 'outbound 需要 --strategy auto|ipv4_only|ipv6_only。' 2 ;; esac
     fi
@@ -6246,6 +6343,10 @@ parse_cli() {
         case "$CLI_PROTOCOL" in
             reality|vless-reality) CLI_PROTOCOL_INDEX=1 ;;
             xhttp-reality|vless-xhttp) CLI_PROTOCOL_INDEX=7 ;;
+            xhttp-h3) CLI_PROTOCOL_INDEX=8 ;;
+            xhttp-h23) CLI_PROTOCOL_INDEX=9 ;;
+            socks5) CLI_PROTOCOL_INDEX=10 ;;
+            anytls-reality) CLI_PROTOCOL_INDEX=11 ;;
             hysteria2|hy2) CLI_PROTOCOL_INDEX=2 ;;
             tuic) CLI_PROTOCOL_INDEX=3 ;;
             anytls) CLI_PROTOCOL_INDEX=4 ;;
@@ -6253,15 +6354,19 @@ parse_cli() {
                 [ -n "$CLI_DOMAIN" ] || die 'Argo 需要 --domain。' 2
                 valid_tunnel_token_format "$CLI_TUNNEL_TOKEN" || die 'Argo 需要完整 Tunnel Token（--tunnel-token-file 或 SB_TUNNEL_TOKEN）；不能使用隧道 ID、API Token 或 VLESS UUID。' 2 ;;
             shadowsocks|ss) CLI_PROTOCOL_INDEX=6 ;;
-            *) die 'add 需要 --protocol reality|xhttp-reality|hysteria2|tuic|anytls|argo|shadowsocks。' 2 ;;
+            *) die 'add 需要 --protocol reality|xhttp-reality|xhttp-h3|xhttp-h23|hysteria2|tuic|anytls|argo|shadowsocks|socks5|anytls-reality。' 2 ;;
         esac
         for option in "${used_options[@]}"; do
-            case "$option" in --sni-*) [[ "$CLI_PROTOCOL_INDEX" =~ ^[17]$ ]] || die "$option 仅适用于 Reality。" 2 ;; esac
-            case "$option" in --xhttp-*|--padding|--enc|--enc-auth) [ "$CLI_PROTOCOL_INDEX" = 7 ] || die "$option 仅适用于 xhttp-reality。" 2 ;; esac
+            case "$CLI_PROTOCOL_INDEX:$option" in
+                8:--password*|9:--password*|10:--sni|10:--uuid|11:--uuid|10:--cert|11:--cert|10:--domain|11:--domain)
+                    die "$CLI_PROTOCOL 不接受 $option。" 2 ;;
+            esac
+            case "$option" in --sni-*) [[ "$CLI_PROTOCOL_INDEX" =~ ^([17]|11)$ ]] || die "$option 仅适用于 Reality。" 2 ;; esac
+            case "$option" in --xhttp-*) [[ "$CLI_PROTOCOL_INDEX" =~ ^[789]$ ]] || die "$option 仅适用于 XHTTP。" 2 ;; --padding|--enc|--enc-auth) [ "$CLI_PROTOCOL_INDEX" = 7 ] || die "$option 仅适用于 xhttp-reality。" 2 ;; esac
             case "$option" in --enc-auth) [ "$CLI_ENC_MODE" != none ] || die '--enc-auth 不能与 --enc none 同用。' 2 ;; esac
             case "$option" in --hop-*) [ "$CLI_PROTOCOL_INDEX" = 2 ] || die "$option 仅适用于 Hysteria2。" 2 ;; esac
         done
-        if [[ "$CLI_PROTOCOL_INDEX" =~ ^[17]$ ]] && [ -n "$CLI_SNI" ]; then
+        if [[ "$CLI_PROTOCOL_INDEX" =~ ^([17]|11)$ ]] && [ -n "$CLI_SNI" ]; then
             reality_sni_allowed_host "$CLI_SNI" || die 'Reality SNI 已排除 Apple 旗下域名，请使用其他域名。' 2
         fi
         if [ "$CLI_PROTOCOL_INDEX" = 6 ] && [ -n "$CLI_PASSWORD" ]; then
@@ -6269,7 +6374,7 @@ parse_cli() {
             get_ss_pass_valid "$CLI_METHOD" "$CLI_PASSWORD" || die 'Shadowsocks 密码不符合所选加密方式。' 2
         fi
     fi
-    if { [ "$CLI_COMMAND" = cert ] || { [ "$CLI_COMMAND" = add ] && [[ "$CLI_PROTOCOL_INDEX" =~ ^[234]$ ]]; }; } && [ "$CLI_CERT" = real ]; then
+    if { [ "$CLI_COMMAND" = cert ] || [ "$CLI_EDIT" = cert ] || { [ "$CLI_COMMAND" = add ] && [[ "$CLI_PROTOCOL_INDEX" =~ ^[23489]$ ]]; }; } && [ "$CLI_CERT" = real ]; then
         [ -n "$CLI_DOMAIN" ] || die '真实证书需要 --domain。' 2
         if [ "$CLI_VALIDATION" = http ]; then
             [ "$CLI_HTTP01_READY" = 1 ] || die 'HTTP-01 需要 --http01-ready，并保证公网 80/TCP 长期可达。' 2
@@ -6542,7 +6647,7 @@ kns_reload() {
 kns_xray_conflict() {
     local tag="$1" port="$2" addr="$3" c
     if [ -f "$CONFIG_FILE" ]; then
-        c=$(jq -r --arg tag "$tag" --arg addr "$addr" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type != "hysteria2" and .type != "tuic") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2
+        c=$(jq -r --arg tag "$tag" --arg addr "$addr" --argjson port "$port" "$JQ_NODE"'[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (net != "udp") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2
         [ "$c" != true ] || return 0
     fi
     check_port_in_xray_config "$port" tcp "$tag"
@@ -6785,13 +6890,13 @@ kns_discover_singbox() {
         separator=,
     done
     public_key_ports="[${public_key_ports}]"
-    jq -c --arg version "$KNS_ADAPTER_VERSION" --argjson hops "$HOPPING_STATE" --argjson registered "$registered" --arg real "$real_domain" --arg self "$self_domain" --argjson publicKeyPorts "$public_key_ports" '
-      [.inbounds[]? | select((.tag? | type) == "string" and .tag != "" and .tag != "dns-in") | . as $inbound |
+    jq -c --arg version "$KNS_ADAPTER_VERSION" --argjson hops "$HOPPING_STATE" --argjson registered "$registered" --arg real "$real_domain" --arg self "$self_domain" --argjson publicKeyPorts "$public_key_ports" "$JQ_NODE"'
+      [.inbounds[]? | select((.tag? | type) == "string" and .tag != "" and .tag != "dns-in" and (child | not)) | . as $inbound |
        ($inbound.type // "unknown") as $type |
        ($inbound.listen_port // 0) as $port |
        ($inbound.users // []) as $users |
-       (if $type == "hysteria2" or $type == "tuic" then "udp"
-        elif $type == "shadowsocks" then "tcp+udp"
+       (if h3 or $type == "hysteria2" or $type == "tuic" then "udp"
+        elif $type == "shadowsocks" or node_label == "xhttp-h23" then "tcp+udp"
         elif $inbound.transport.type? == "ws" then "ws" else "tcp" end) as $transport |
        (if $type == "vless" then (if $inbound.tls.reality.enabled? == true and $transport == "tcp" then "reality" else "unsupported" end)
         elif $type == "shadowsocks" then "none" else "tls" end) as $security |
@@ -6820,11 +6925,9 @@ kns_config_transport_references() {
     local port="$1" network="$2" count=0 extra=0
     if [ -e "$CONFIG_FILE" ] || [ ! -e "$XRAY_CONFIG_FILE" ]; then
         [ -r "$CONFIG_FILE" ] || return 2
-        count=$(jq -er --argjson port "$port" --arg network "$network" '
+        count=$(jq -er --argjson port "$port" --arg network "$network" "$JQ_NODE"'
           [.inbounds[]? | select(.listen_port == $port) | select(
-            if $network == "tcp" then (.type != "hysteria2" and .type != "tuic")
-            elif $network == "udp" then (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks" or (.type != "vless" and .type != "trojan" and .type != "vmess" and .type != "anytls"))
-            else true end
+            $network == "tcp+udp" or net == "both" or net == $network
           )] | length' "$CONFIG_FILE") || return 2
     fi
     if [ "$network" != udp ] && [ -f "$XRAY_CONFIG_FILE" ]; then
@@ -7203,11 +7306,11 @@ kns_anytls_reality_material() {
     [ -n "$private_key" ] && [ -n "$public_key" ] && [ -n "$short_id" ] || return 1
     # The camouflage site negotiates ALPN; only a value the caller asked for is written.
     KNS_ALPN_EFFECTIVE="${KNS_ALPN_JSON:-[]}"
-    KNS_INBOUND=$(jq -cn --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --arg pass "$password" --arg sni "$KNS_SNI" --arg pk "$private_key" --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" --arg hs "$KNS_HANDSHAKE_SERVER" --argjson hp "$KNS_HANDSHAKE_PORT" --argjson p "$KNS_LISTEN_PORT" '
+    KNS_INBOUND=$(jq -cn --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --rawfile pass <(printf '%s' "$password") --arg sni "$KNS_SNI" --rawfile pk <(printf '%s' "$private_key") --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" --arg hs "$KNS_HANDSHAKE_SERVER" --argjson hp "$KNS_HANDSHAKE_PORT" --argjson p "$KNS_LISTEN_PORT" '
         {type:"anytls",tag:$tag,listen:$addr,listen_port:$p,users:[{password:$pass}],
          tls:({enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:(if $hs == "" then $sni else $hs end),server_port:$hp},private_key:$pk,short_id:[$sid]}}
               + (if ($alpn|length) > 0 then {alpn:$alpn} else {} end))}') || return 1
-    KNS_CLIENT=$(jq -cn --arg pass "$password" --arg sni "$KNS_SNI" --arg pub "$public_key" --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{password:$pass},tls:{enabled:true,security:"reality",server_name:$sni,public_key:$pub,short_id:$sid,alpn:$alpn}}') || return 1
+    KNS_CLIENT=$(jq -cn --rawfile pass <(printf '%s' "$password") --arg sni "$KNS_SNI" --arg pub "$public_key" --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{password:$pass},tls:{enabled:true,security:"reality",server_name:$sni,public_key:$pub,short_id:$sid,alpn:$alpn}}') || return 1
 }
 
 # Extend the sing-box Reality inbound, retaining the KNS XHTTP callback format.
@@ -7626,8 +7729,8 @@ kns_enable_conflicts() {
     if [ "$KNS_ENGINE" = xray ]; then kns_xray_conflict "$tag" "$port" "$address"; return $?; fi
     if [ "$network" != tcp ] && hopping_port_reserved "$port"; then return 0; fi
     case "$network" in
-      tcp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type != "hysteria2" and .type != "tuic") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
-      udp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
+      tcp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" "$JQ_NODE"'[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (net != "udp") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
+      udp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" "$JQ_NODE"'[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (net != "tcp") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
       tcp+udp) conflict=$(jq -r --arg tag "$tag" --arg addr "$address" --argjson port "$port" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") || return 2 ;;
       *) return 2 ;;
     esac
@@ -7703,8 +7806,8 @@ kns_apply() {
             case $? in 0) conflict=true ;; 1) ;; *) kns_emit_error config_invalid '无法核对端口冲突。'; return 1 ;; esac
         else
         case "$KNS_NETWORK" in
-          tcp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type != "hysteria2" and .type != "tuic") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
-          udp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (.type == "hysteria2" or .type == "tuic" or .type == "shadowsocks") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
+          tcp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" "$JQ_NODE"'[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (net != "udp") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
+          udp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" "$JQ_NODE"'[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (net != "tcp") and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
           tcp+udp) conflict=$(jq -r --arg tag "$KNS_TAG" --arg addr "$KNS_LISTEN_ADDR" --argjson port "$KNS_LISTEN_PORT" '[.inbounds[]? | select(.tag != $tag and .listen_port == $port and (((.listen // "") as $a | $a == "" or $a == "::" or $a == "0.0.0.0" or $addr == "::" or $addr == "0.0.0.0" or $a == $addr)))] | length > 0' "$CONFIG_FILE") ;;
         esac
         if [ "$KNS_NETWORK" != udp ] && check_port_in_xray_config "$KNS_LISTEN_PORT" tcp "$KNS_TAG"; then conflict=true; fi
@@ -8180,7 +8283,7 @@ cli_dispatch() {
                     if [ -n "$CLI_TAG" ]; then
                         jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null || return 1
                     fi
-                    jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | [.tag,.type,(.listen_port|tostring)] | @tsv' "$CONFIG_FILE" || return 1
+                    jq -r --arg tag "$CLI_TAG" "$JQ_NODE"'.inbounds[] | select(child | not) | select($tag == "" or .tag == $tag) | [.tag,node_label,(.listen_port|tostring)] | @tsv' "$CONFIG_FILE" || return 1
                     [ -n "$CLI_TAG" ] || xray_list ;;
                 links)
                     if [ -n "$CLI_TAG" ]; then
@@ -8193,7 +8296,7 @@ cli_dispatch() {
                         printf '[提示] 进程额度不足，已跳过链接生成；请稍后重试，或用 --address 指定地址。\n' >&2
                         return 1
                     fi
-                    tags=$(jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | .tag' "$CONFIG_FILE") || return 1
+                    tags=$(jq -r --arg tag "$CLI_TAG" "$JQ_NODE"'.inbounds[] | select(child | not) | select($tag == "" or .tag == $tag) | .tag' "$CONFIG_FILE") || return 1
                     if [ -n "$tags" ]; then
                         while IFS= read -r tag; do
                             if [ "$CLI_LINK_FORMAT" = uri ]; then build_share_url "$tag" "$ip" || rc=1
@@ -8202,6 +8305,17 @@ cli_dispatch() {
                     fi
                     [ -n "$CLI_TAG" ] || cli_links_xray "" || rc=1
                     return "$rc" ;;
+                edit)
+                    local node protocol
+                    node=$(menu_node_snapshot "$CLI_TAG") || return 1
+                    protocol=$(jq -r "$JQ_NODE"'node_label' <<< "$node") || return 1
+                    case "$protocol:$CLI_EDIT" in
+                        xhttp-h3:uuid|xhttp-h23:uuid|xhttp-h3:cert|xhttp-h23:cert|socks5:pass|anytls-reality:pass|anytls-reality:sni) ;;
+                        xhttp-h3:port|xhttp-h23:port|socks5:port|anytls-reality:port) ;;
+                        xhttp-h3:tag|xhttp-h23:tag|socks5:tag|anytls-reality:tag) ;;
+                        *) echo '[错误] 此协议不支持该 CLI 修改，请使用交互菜单。' >&2; return 1 ;;
+                    esac
+                    modify_config "$CLI_TAG" "$node" "$CLI_EDIT" ;;
                 delete) del_config ;;
                 hopping) ensure_deps ss || return 1; hopping_configure "$CLI_TAG" "$CLI_HOP_PORTS" "$CLI_HOP_INTERVAL" ;;
                 check) check_kernel_config "$CONFIG_FILE" ;;
@@ -8233,7 +8347,7 @@ main() {
         status|doctor|logs) cli_dispatch; return $? ;;
     esac
     case "$CLI_COMMAND" in
-        install|add|hopping|delete|update|uninstall|cert|outbound|bbr|start|stop|restart|update-script)
+        install|add|edit|hopping|delete|update|uninstall|cert|outbound|bbr|start|stop|restart|update-script)
             onebox_require_pid_headroom 8 "OneBox $CLI_COMMAND" || return 1 ;;
     esac
     trap cleanup_on_exit EXIT
