@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.19"
+ONEBOX_SCRIPT_VERSION="1.0.20"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -351,41 +351,27 @@ get_ip() {
     return 0
 }
 
+kernel_asset() {
+    local arch=$SB_ARCH suffix=''
+    case $arch in armv6|armv7) arch=arm-${arch#arm} ;; esac
+    [ "$PACKAGE_MANAGER" != apk ] || suffix=-musl
+    jq -er --arg arch "$arch" --arg suffix "$suffix" --arg requested "${1:-}" '
+        first((if type == "array" then .[] else . end) |
+            select(.draft != true) | .tag_name as $tag |
+            select($tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+([.-][A-Za-z0-9.-]+)?$")) |
+            select($requested == "" or $tag == ("v" + $requested)) |
+            ($tag | ltrimstr("v")) as $ver |
+            ("sing-box-" + $ver + "-linux-" + $arch) as $base |
+            .assets as $assets | ($base + $suffix, $base) as $stem |
+            $assets[]? | select(.name == ($stem + ".tar.gz")) |
+            select(.browser_download_url == ("https://github.com/MiChongs/sing-box/releases/download/" + $tag + "/" + .name)) |
+            [$ver, $stem, .digest] | @tsv)'
+}
+
 get_latest_version() {
-    mkdir -p "$CONFIG_DIR" 2>/dev/null
-    local CACHE_FILE="$CONFIG_DIR/.version_cache"
-    [ -f "$CACHE_FILE" ] && chmod 600 "$CACHE_FILE" 2>/dev/null
-
-    local CACHE_TTL=3600
-    local NOW
-    NOW=$(date +%s)
-
-    if [ -z "$GLOBAL_LATEST_VER" ]; then
-        if [ -f "$CACHE_FILE" ]; then
-            local CACHE_TIME
-            CACHE_TIME=$(head -n 1 "$CACHE_FILE" 2>/dev/null)
-            local CACHE_VER
-            CACHE_VER=$(tail -n 1 "$CACHE_FILE" 2>/dev/null)
-            if [[ "$CACHE_TIME" =~ ^[0-9]+$ ]] && [ $((NOW - CACHE_TIME)) -le $CACHE_TTL ] && [ -n "$CACHE_VER" ]; then
-                GLOBAL_LATEST_VER="$CACHE_VER"
-                echo "$GLOBAL_LATEST_VER"
-                return
-            fi
-        fi
-
-        local res
-        res=$(http_get "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
-              | grep '"tag_name":' \
-              | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' \
-              | head -n 1)
-        if [[ "$res" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            GLOBAL_LATEST_VER=${res#v}
-            echo "$NOW" > "$CACHE_FILE"
-            echo "$GLOBAL_LATEST_VER" >> "$CACHE_FILE"
-            chmod 600 "$CACHE_FILE" 2>/dev/null
-        fi
-    fi
-    echo "$GLOBAL_LATEST_VER"
+    local asset
+    asset=$(http_get 'https://api.github.com/repos/MiChongs/sing-box/releases?per_page=5' | kernel_asset) || return 1
+    printf '%s\n' "${asset%%$'\t'*}"
 }
 
 JQ_DNS_LOCAL='.dns.servers |= (. // []) |
@@ -574,8 +560,8 @@ load_secrets() {
     for key in $(compgen -A variable); do
         case "$key" in
             REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) unset "$key" || return 1 ;;
-            REALITY_PUB_*|ARGO_IP_*|ARGO_DOMAIN_*|XRAY_PUB_*|XRAY_ENC_*)
-                [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
+            REALITY_PUB_*|VLESS_ENC_*|ARGO_IP_*|ARGO_DOMAIN_*|XRAY_PUB_*|XRAY_ENC_*)
+                [[ "$key" =~ ^(REALITY_PUB|VLESS_ENC|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
         esac
     done
     [ -f "$SECRETS_FILE" ] || return 0
@@ -586,7 +572,7 @@ load_secrets() {
         val="${BASH_REMATCH[2]}"
         case "$key" in
             REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) ;;
-            *) [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] || continue ;;
+            *) [[ "$key" =~ ^(REALITY_PUB|VLESS_ENC|ARGO_IP|ARGO_DOMAIN|XRAY_PUB|XRAY_ENC)_[0-9]+$ ]] || continue ;;
         esac
         printf -v "$key" '%s' "$val" || return 1
     done < "$SECRETS_FILE"
@@ -735,7 +721,7 @@ cleanup_node_secrets() {
         remove_secret "ARGO_IP_${port}" || return 1
         remove_secret "ARGO_DOMAIN_${port}" || return 1
     elif [ "$type" == "vless" ]; then
-        remove_secret "REALITY_PUB_${port}" || return 1
+        remove_secret "REALITY_PUB_${port}" && remove_secret "VLESS_ENC_${port}" || return 1
     fi
     return 0
 }
@@ -1312,36 +1298,16 @@ stop_sing_box_if_present() {
 }
 
 download_kernel_archive() {
-    local ver="$1" d="$2" suffix="" loader digest actual name
-    for loader in /lib/ld-musl-*.so.1; do [ ! -e "$loader" ] || suffix=-musl; done
-    KERNEL_ASSET_STEM="sing-box-${ver}-linux-${SB_ARCH}${suffix}"
-    if ! fetch_url "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${KERNEL_ASSET_STEM}.tar.gz" "$d/archive"; then
-        [ -n "$suffix" ] || return 1
-        printf '[提示] 此版本/架构未取得 musl 包，尝试通用包。\n' >&2
-        KERNEL_ASSET_STEM="sing-box-${ver}-linux-${SB_ARCH}"
-        fetch_url "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${KERNEL_ASSET_STEM}.tar.gz" "$d/archive" || return 1
-    fi
-    name="${KERNEL_ASSET_STEM}.tar.gz"
-    if http_get "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${ver}" > "$d/release.json"; then
-        digest=$(jq -r --arg name "$name" '.assets[]? | select(.name == $name) | .digest // empty' "$d/release.json") || return 1
-        if [[ "$digest" =~ ^sha256:([0-9a-f]{64})$ ]]; then
-            digest="${BASH_REMATCH[1]}"
-            actual=$(sha256sum "$d/archive") || return 1
-            [ "${actual%% *}" = "$digest" ] || { echo '[错误] 下载包 SHA-256 校验失败。' >&2; return 1; }
-        else
-            if [ "${KNS_REQUIRE_KERNEL_DIGEST:-0}" = 1 ]; then
-                echo '[错误] 此发行包未提供可验证的 GitHub SHA-256 摘要。' >&2
-                return 1
-            fi
-            echo '[提示] 此发行包未提供 GitHub SHA-256 摘要，已通过 HTTPS 下载。' >&2
-        fi
-    else
-        if [ "${KNS_REQUIRE_KERNEL_DIGEST:-0}" = 1 ]; then
-            echo '[错误] 无法读取发行摘要，拒绝执行 KNS 内核升级。' >&2
-            return 1
-        fi
-        echo '[提示] 无法读取发行摘要（网络/API 限额）；已通过 HTTPS 下载。' >&2
-    fi
+    local ver=$1 d=$2 asset selected expected actual
+    asset=$(http_get "https://api.github.com/repos/MiChongs/sing-box/releases/tags/v${ver}" | kernel_asset "$ver") || {
+        printf '未找到 MiChongs v%s Linux %s 安装包。\n' "$ver" "$SB_ARCH" >&2
+        return 1
+    }
+    IFS=$'\t' read -r selected KERNEL_ASSET_STEM expected <<< "$asset"
+    [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf '缺少有效的 SHA-256 摘要。\n' >&2; return 1; }
+    fetch_url "https://github.com/MiChongs/sing-box/releases/download/v${selected}/${KERNEL_ASSET_STEM}.tar.gz" "$d/archive" || return 1
+    actual=$(sha256sum "$d/archive") || return 1
+    [ "${actual%% *}" = "${expected#sha256:}" ] || { printf 'MiChongs 内核 SHA-256 校验失败。\n' >&2; return 1; }
 }
 
 install_kernel() {
@@ -1400,8 +1366,11 @@ install_kernel() {
         fi
         run_step "[1/4] 下载 sing-box v${ver} (${SB_ARCH})" download_kernel_archive "$ver" "$d" || exit 1
         mkdir "$d/extract" || exit 1
-        run_step "[2/4] 解压内核" tar -xzf "$d/archive" -C "$d/extract" "$KERNEL_ASSET_STEM/sing-box" || exit 1
-        newbin="$d/extract/$KERNEL_ASSET_STEM/sing-box"
+        local member
+        member=$(tar -tzf "$d/archive" | grep -Fx -e "$KERNEL_ASSET_STEM" -e "$KERNEL_ASSET_STEM/sing-box" -e sing-box) || exit 1
+        [[ "$member" != *$'\n'* ]] || exit 1
+        run_step "[2/4] 解压内核" tar -xzf "$d/archive" -C "$d/extract" "$member" || exit 1
+        newbin="$d/extract/$member"
         [ -f "$newbin" ] && [ ! -L "$newbin" ] && chown 0:0 "$newbin" && chmod 755 "$newbin" || exit 1
         if ! run_step "[3/4] 验证内核运行" "$newbin" version; then
             if [ "$PACKAGE_MANAGER" = apk ] && [[ "$KERNEL_ASSET_STEM" != *-musl ]]; then
@@ -1409,6 +1378,7 @@ install_kernel() {
                 run_step '验证兼容层及内核' "$newbin" version || exit 1
             else exit 1; fi
         fi
+        [ "$(kns_current_kernel_version "$newbin")" = "$ver" ] || { printf '下载的内核版本与目标不一致。\n' >&2; exit 1; }
         sb_bin_ge_112 "$newbin" && new_is_112=1
         if [ -f "$CONFIG_FILE" ]; then
             config_staged=$(mktemp "$CONFIG_DIR/.kernel-config.XXXXXX") || exit 1
@@ -1767,76 +1737,6 @@ xray_tx_rollback() {
     XRAY_TX_DIR=""
 }
 
-xray_unique_tag() {
-    local tag="$1" n=2 base="$1"
-    while xray_has_tag "$tag" || { [ -f "$CONFIG_FILE" ] && jq -e --arg tag "$tag" 'any(.inbounds[]?; .tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; }; do
-        tag="${base}-${n}"; n=$((n + 1))
-    done
-    printf '%s\n' "$tag"
-}
-
-add_xray_node() {
-    local PORT TAG UUID SNI PK PUB SID DEC ENC XPATH XMODE XPAD LISTEN keys out idx host base ip=""
-    load_secrets || return 1
-    if [ -n "${CLI_PORT:-}" ]; then PORT="$CLI_PORT"; else PORT=$(rand_port) || return 1; fi
-    if check_port "$PORT" tcp; then printf '[错误] 端口 %s 已被占用！\n' "$PORT" >&2; return 1; fi
-
-    host=$(hostname 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/-\+/-/g; s/^-//; s/-$//')
-    [ -n "$host" ] || host=vps
-    base="${CLI_TAG:-vless-xhttp-${host}}"
-    if [ -n "${CLI_TAG:-}" ]; then
-        if xray_has_tag "$CLI_TAG" || { [ -f "$CONFIG_FILE" ] && jq -e --arg tag "$CLI_TAG" 'any(.inbounds[]?; .tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; }; then
-            printf '[错误] 节点名称已存在：%s\n' "$CLI_TAG" >&2; return 1
-        fi
-        TAG="$CLI_TAG"
-    else
-        TAG=$(xray_unique_tag "$base") || return 1
-    fi
-
-    UUID="${CLI_UUID:-}"
-    [ -n "$UUID" ] || UUID=$("$XRAY_BIN" uuid 2>/dev/null) || return 1
-    resolve_reality_sni SNI || return 1
-    xray_gen_reality_keys || return 1
-    PK="$XRAY_PK" PUB="$XRAY_PUB"
-    SID=$(openssl rand -hex 4 2>/dev/null) || return 1
-
-    xray_gen_enc "$CLI_ENC_MODE" "$CLI_ENC_AUTH" || return 1
-    DEC="$XRAY_DEC" ENC="$XRAY_ENC"
-
-    XPATH="$CLI_XHTTP_PATH"
-    [ -n "$XPATH" ] || XPATH="/$(openssl rand -hex 4)" || return 1
-    XMODE="$CLI_XHTTP_MODE"
-    XPAD="$CLI_PADDING"; [ "$XPAD" != off ] || XPAD=""
-    LISTEN="::"; [ -s /proc/net/if_inet6 ] || LISTEN="0.0.0.0"
-
-    xray_tx_begin || return 1
-    if ! save_secret "XRAY_PUB_${PORT}" "$PUB" || ! save_secret "XRAY_ENC_${PORT}" "$ENC" ||
-       ! apply_xray_jq '.inbounds += [{
-            tag: $tag, listen: $listen, port: $port, protocol: "vless",
-            settings: {clients: [{id: $uuid, flow: "xtls-rprx-vision"}], decryption: $dec},
-            streamSettings: {network: "xhttp", security: "reality",
-              realitySettings: {target: ($sni + ":443"), serverNames: [$sni], privateKey: $pk, shortIds: [$sid]},
-              xhttpSettings: ({path: $path, mode: $mode} + (if $pad != "" then {xPaddingBytes: $pad} else {} end))}}]' \
-            --arg tag "$TAG" --arg listen "$LISTEN" --argjson port "$PORT" --arg uuid "$UUID" --arg dec "$DEC" \
-            --arg sni "$SNI" --arg pk "$PK" --arg sid "$SID" --arg path "$XPATH" --arg mode "$XMODE" --arg pad "$XPAD"; then
-        xray_tx_rollback || return 1
-        return 1
-    fi
-    if ! restart_xray_service; then
-        printf '%s\n' '节点启动失败，正在恢复 Xray 配置。' >&2
-        xray_tx_rollback || return 1
-        return 1
-    fi
-    xray_tx_commit || return 1
-
-    if [ "$CLI_FIREWALL" = y ]; then open_fw_port "$PORT" tcp || return 1; fi
-    printf '[完成] 节点 %s 已创建：VLESS + XHTTP + Reality%s，端口 %s/tcp。\n' "$TAG" "$([ "$ENC" = none ] || printf ' + enc')" "$PORT"
-    get_ip || :
-    ip="$GLOBAL_IP"
-    if [ -n "$ip" ]; then build_xray_share_url "$TAG" "$ip"
-    else printf '[提示] 未取得公网地址，请稍后执行 onebox links --tag %s 或使用 --address。\n' "$TAG" >&2; fi
-}
-
 build_xray_share_url() {
     local tag="$1" ip="$2" fields port uuid sni sid path mode pad pbk enc extra=""
     load_secrets || return 1
@@ -1896,15 +1796,6 @@ del_xray_node() {
         return 1
     fi
     printf '[完成] 配置 %s 已删除！\n' "$tag"
-}
-
-cli_add_xray() {
-    ensure_deps curl wget jq tar gzip openssl ss sha256sum base64 flock unzip || return 1
-    mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || return 1
-    if ! xray_ok; then cli_update_xray || return 1; fi
-    init_xray_config || return 1
-    fetch_script "$ONEBOX_SELF" || return 1
-    add_xray_node
 }
 
 install_packages() {
@@ -2376,7 +2267,7 @@ reality_sni_candidates() {
 
 select_reality_sni_preset() {
     local preset_destination="$1" preset_choice preset_index
-    local -a preset_hosts=(www.cesnet.cz www.apache.org www.surf.nl www.php.net www.kernel.org)
+    local -a preset_hosts=(www.sinet.ad.jp www.apache.org www.surf.nl www.php.net www.kernel.org)
     if [ "$NON_INTERACTIVE" = 1 ]; then
         printf '[提示] 使用第一个预设 SNI：%s（未经本机测速，请验证实际连接）。\n' "${preset_hosts[0]}" >&2
         printf -v "$preset_destination" '%s' "${preset_hosts[0]}"
@@ -3674,6 +3565,19 @@ build_share_url() {
                 if [ -z "$IP" ]; then echo -e "${RED}[错误] [获取公网IP异常，无法生成 VLESS-REALITY 链接]${PLAIN}" >&2; return 1; fi
                 local var_name="REALITY_PUB_${PORT}"
                 local PUB="${!var_name}"
+                local node enc flow mode path pad extra=""
+                node=$(jq -ce --arg tag "$TAG" '.inbounds[] | select(.tag==$tag)' "$CONFIG_FILE") || return 1
+                if [ "$(jq -r '.transport.type' <<< "$node")" = xhttp ]; then
+                    [ -n "$PUB" ] || return 1
+                    enc=$(kns_mi_encryption "$PORT" "$(jq -r '.decryption // "none"' <<< "$node")") || return 1
+                    flow=$(jq -r '.users[0].flow // ""' <<< "$node")
+                    mode=$(jq -r '.transport.mode // "auto"' <<< "$node")
+                    path=$(jq -r '.transport.path' <<< "$node")
+                    pad=$(jq -r '.transport.x_padding_bytes // ""' <<< "$node")
+                    [ -z "$pad" ] || extra="&extra=$(url_encode "$(jq -cn --arg p "$pad" '{xPaddingBytes:$p}')")"
+                    printf '%s\n' "vless://${N_UUID}@${IP_URI}:${PORT}?encryption=${enc}${flow:+&flow=$flow}&security=reality&sni=${SNI}&fp=chrome&pbk=${PUB}&sid=${SID}&type=xhttp&path=$(url_encode "$path")&mode=${mode}${extra}#${TAG}"
+                    return
+                fi
                 printf '%s\n' "vless://${N_UUID}@${IP_URI}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUB}&sid=${SID}&type=tcp&headerType=none#${TAG}"
             elif [ "$IS_WS" == "1" ]; then
                 local var_ip="ARGO_IP_${PORT}"
@@ -3760,7 +3664,11 @@ print_config_detail() {
                 echo -e "地址 (address)\t\t\t= ${IP_DISP:-[获取公网IP失败]}"
                 echo -e "端口 (port)\t\t\t= $PORT"
                 echo -e "用户ID (id)\t\t\t= $N_UUID"
-                echo -e "流控 (flow)\t\t\t= xtls-rprx-vision"
+                local flow network
+                flow=$(jq -r --arg tag "$TAG" '.inbounds[] | select(.tag==$tag) | .users[0].flow // ""' "$CONFIG_FILE")
+                network=$(jq -r --arg tag "$TAG" '.inbounds[] | select(.tag==$tag) | .transport.type // "tcp"' "$CONFIG_FILE")
+                echo -e "传输 (network)\t\t\t= $network"
+                echo -e "流控 (flow)\t\t\t= ${flow:-无}"
                 echo -e "传输层安全 (TLS)\t\t= reality"
                 echo -e "伪装域名 (sni)\t\t\t= $SNI"
                 echo -e "公钥 (pbk)\t\t\t= $PUB"
@@ -3920,11 +3828,12 @@ menu_add_node() {
         echo -e " 4) AnyTLS"
         echo -e " 5) VLESS-Argo"
         echo -e " 6) Shadowsocks"
+        echo -e " 7) VLESS-XHTTP-REALITY（MiChongs）"
         echo -e " 0) 返回\n"
-        ask "请选择 [0-6]: " proto_idx
+        ask "请选择 [0-7]: " proto_idx
         case "$proto_idx" in
             0) return 0 ;;
-            [1-6]) menu_action add "$proto_idx"; pause ;;
+            [1-7]) menu_action add "$proto_idx"; pause ;;
             *) echo -e "${RED}[错误] 输入错误，请重新选择！${PLAIN}"; sleep 1 ;;
         esac
     done
@@ -3932,6 +3841,7 @@ menu_add_node() {
 
 add_config() {
         local proto_idx="${1:-$CLI_PROTOCOL_INDEX}"
+        if [ "$proto_idx" = 7 ] && [ "$NON_INTERACTIVE" = 0 ]; then xhttp_menu_options || return 1; fi
         load_secrets
         local DEF_PORT
         if [ -n "${CLI_PORT:-}" ] && [ "$NON_INTERACTIVE" = 1 ]; then DEF_PORT="$CLI_PORT"
@@ -3940,7 +3850,7 @@ add_config() {
 
         local f_proto=""
         local check_proto="tcp"
-        if [[ "$proto_idx" == "1" || "$proto_idx" == "4" ]]; then f_proto="tcp"; check_proto="tcp"
+        if [[ "$proto_idx" == "7" || "$proto_idx" == "1" || "$proto_idx" == "4" ]]; then f_proto="tcp"; check_proto="tcp"
         elif [[ "$proto_idx" == "2" || "$proto_idx" == "3" ]]; then f_proto="udp"; check_proto="udp"
         elif [ "$proto_idx" == "5" ]; then f_proto=""; check_proto="tcp"
         elif [ "$proto_idx" == "6" ]; then f_proto="both"; check_proto="both"
@@ -3969,6 +3879,7 @@ add_config() {
         local DEF_TAG=""
         case "$proto_idx" in
             1) DEF_TAG="vless-reality" ;;
+            7) DEF_TAG="vless-xhttp" ;;
             2) DEF_TAG="hysteria2" ;;
             3) DEF_TAG="tuic" ;;
             4) DEF_TAG="anytls" ;;
@@ -4014,7 +3925,7 @@ add_config() {
         local jq_ok=1
 
         case "$proto_idx" in
-            1)
+            1|7)
                 local UUID
                 UUID=$(get_uuid) || return 1
                 local SNI
@@ -4028,10 +3939,21 @@ add_config() {
                 local SID
                 SID=$(/usr/local/lib/onebox/sing-box generate rand --hex 4) || return 1
                 [ -n "$PK" ] && [ -n "$PUB" ] && [ -n "$SID" ] || return 1
-                save_secret "REALITY_PUB_${PORT}" "$PUB" || { restore_config_and_service || return 1; return 1; }
-
-                apply_jq_config '.inbounds += [{"type":"vless","tag":$tag,"listen":"::","listen_port":$p,"users":[{"uuid":$uuid,"flow":"xtls-rprx-vision"}],"tls":{"enabled":true,"server_name":$sni,"reality":{"enabled":true,"handshake":{"server":$sni,"server_port":443},"private_key":$pk,"short_id":[$sid]}}}]' \
-                --argjson p "$PORT" --arg uuid "$UUID" --arg sni "$SNI" --arg pk "$PK" --arg sid "$SID" --arg tag "$TAG" || jq_ok=0
+                local KNS_INBOUND
+                KNS_INBOUND=$(jq -cn --arg tag "$TAG" --argjson p "$PORT" --arg uuid "$UUID" --arg sni "$SNI" --arg pk "$PK" --arg sid "$SID" \
+                  '{type:"vless",tag:$tag,listen:"::",listen_port:$p,users:[{uuid:$uuid,flow:"xtls-rprx-vision"}],tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},private_key:$pk,short_id:[$sid]}}}') || { restore_config_and_service; return 1; }
+                if [ "$proto_idx" = 7 ]; then
+                    local KNS_CLIENT KNS_CLIENT_PROTOCOL KNS_INSTANCE_FILE='' KNS_INSTANCE_ID="$TAG" KNS_SNI="$SNI"
+                    local KNS_XHTTP_PATH="$CLI_XHTTP_PATH" KNS_XHTTP_MODE="$CLI_XHTTP_MODE" KNS_PADDING="$CLI_PADDING"
+                    local KNS_ENC_MODE="$CLI_ENC_MODE" KNS_ENC_AUTH="$CLI_ENC_AUTH"
+                    KNS_CLIENT=$(jq -cn --arg pub "$PUB" '{tls:{public_key:$pub}}') &&
+                    kns_mi_xhttp && kns_mi_secrets_save "$KNS_CLIENT" "$PORT" || jq_ok=0
+                else
+                    save_secret "REALITY_PUB_${PORT}" "$PUB" || jq_ok=0
+                fi
+                if [ "$jq_ok" = 1 ]; then
+                    apply_jq_config '.inbounds += [$inbound]' --argjson inbound "$KNS_INBOUND" || jq_ok=0
+                fi
                 ;;
             2)
                 local PASS
@@ -4411,6 +4333,10 @@ modify_config() {
                     IS_ARGO=1
                 fi
                 if [ "$IS_REALITY_NODE" -eq 1 ]; then
+                    local var_enc="VLESS_ENC_${OLD_PORT}"
+                    if [ -n "${!var_enc:-}" ]; then
+                        save_secret "VLESS_ENC_${NEW_PORT}" "${!var_enc}" || { restore_config_and_service; return 1; }
+                    fi
                     local var_pub="REALITY_PUB_${OLD_PORT}"
                     local PUB="${!var_pub}"
                     if [ -n "$PUB" ]; then
@@ -5325,20 +5251,10 @@ xray_menu_select() {
     done
 }
 
-xray_menu_add() {
+xhttp_menu_options() {
     local v
     ui_clear
-    echo -e "添加节点: VLESS + XHTTP + Reality（Xray 内核，需客户端支持 XHTTP）\n直接回车使用方括号内的默认值。\n"
-    ask "监听端口 [留空随机]: " v
-    if [ -n "$v" ]; then
-        [[ "$v" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$v" -le 65535 ] || { echo -e "${RED}[错误] 端口必须为 1-65535。${PLAIN}"; return 1; }
-        CLI_PORT="$v"
-    else CLI_PORT=""; fi
-    ask "节点名称 [留空自动]: " v
-    if [ -n "$v" ]; then
-        [[ "$v" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo -e "${RED}[错误] 名称只能含字母、数字、. _ -。${PLAIN}"; return 1; }
-        CLI_TAG="$v"
-    else CLI_TAG=""; fi
+    echo -e "添加节点: VLESS + XHTTP + Reality（MiChongs sing-box，需客户端支持 XHTTP）\n直接回车使用方括号内的默认值。\n"
     ask "XHTTP 模式 auto/packet-up/stream-up/stream-one [auto]: " v; v="${v:-auto}"
     case "$v" in auto|packet-up|stream-up|stream-one) CLI_XHTTP_MODE="$v" ;; *) echo -e "${RED}[错误] 模式无效。${PLAIN}"; return 1 ;; esac
     ask "XHTTP 路径 [留空随机]: " v
@@ -5359,7 +5275,7 @@ xray_menu_add() {
         ask "Encryption 认证 x25519/mlkem768（后者链接很长）[x25519]: " v; v="${v:-x25519}"
         case "$v" in x25519|mlkem768) CLI_ENC_AUTH="$v" ;; *) echo -e "${RED}[错误] 认证方式无效。${PLAIN}"; return 1 ;; esac
     fi
-    menu_action xray-add
+    return 0
 }
 
 xray_menu_links() {
@@ -5394,7 +5310,7 @@ xray_menu_service() {
         start|restart) ;;
         *) return 2 ;;
     esac
-    xray_ok || { echo -e "${RED}[错误] 尚未安装 Xray，请先添加节点。${PLAIN}" >&2; return 1; }
+    xray_ok || { echo -e "${RED}[错误] 未安装旧 Xray 内核。${PLAIN}" >&2; return 1; }
     [ -r "$XRAY_CONFIG_FILE" ] && count=$(jq -r '.inbounds | length' "$XRAY_CONFIG_FILE" 2>/dev/null) && [ "${count:-0}" -gt 0 ] ||
         { echo -e "${RED}[错误] 没有 Xray 节点。${PLAIN}" >&2; return 1; }
     if [ "$action" = start ] && [ "$(managed_service_state "$XRAY_SERVICE")" = active ]; then
@@ -5425,8 +5341,8 @@ xray_manage() {
         ui_clear
         echo -e "选择: Xray 节点（VLESS + XHTTP + Reality）\n"
         if xray_ok; then echo -e "xray $(xray_current_version): $(managed_service_state "$XRAY_SERVICE")\n"
-        else echo -e "xray: 未安装（添加节点时自动安装）\n"; fi
-        echo -e " 1) 添加节点"
+        else echo -e "旧 Xray 内核未安装\n"; fi
+        echo -e " 1) 添加 XHTTP 节点（MiChongs）"
         echo -e " 2) 节点列表"
         echo -e " 3) 查看链接"
         echo -e " 4) 删除节点"
@@ -5438,7 +5354,7 @@ xray_manage() {
         echo -e " 0) 返回\n"
         ask "请选择 [0-9]: " x_idx
         case "$x_idx" in
-            1) xray_menu_add; pause ;;
+            1) menu_action add 7; pause ;;
             2) ui_clear; xray_list || :; pause ;;
             3) xray_menu_links; pause ;;
             4) xray_menu_delete; pause ;;
@@ -5461,7 +5377,7 @@ menu() {
         SB_STATUS=$(managed_service_state onebox)
         [ "$SB_STATUS" == "active" ] && ST_COLOR=$GREEN || ST_COLOR=$RED
 
-        VER=$( ( /usr/local/lib/onebox/sing-box version ) 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+        VER=$(kns_current_kernel_version || :)
         if [ -n "$VER" ]; then
             VER_SHOW="$VER"
         else
@@ -5487,7 +5403,7 @@ menu() {
         echo -e " 7) 更新"
         echo -e " 8) 其他"
         echo -e " 9) 卸载"
-        echo -e " x) Xray 节点 (XHTTP + Reality)"
+        echo -e " x) 旧 Xray 节点管理"
         echo -e " 0) 退出\n"
         ask "请选择 [0-9/x]: " choice
 
@@ -6142,7 +6058,7 @@ Reality SNI 自动检测选项（仅 add --protocol reality）:
   --sni-timeout 1..15          每次请求超时秒数，默认 5
                                具体地区先测本地机构，再测该地区全球通用站
                                短证书链优先、同组按耗时排名；--sni 跳过检测
-xhttp-reality（Xray 内核：VLESS + XHTTP + Reality + vision，自动安装 Xray）:
+xhttp-reality（MiChongs sing-box：VLESS + XHTTP + Reality + Vision）:
   --xhttp-mode auto|packet-up|stream-up|stream-one   默认 auto
   --xhttp-path /PATH           默认随机；--padding N|MIN-MAX|off  默认 100-1000
   --enc none|native|xorpub|random   VLESS Encryption，默认 native；none 关闭
@@ -6604,9 +6520,10 @@ kns_set_engine() {
 }
 
 kns_manifest_engine_ok() {
-    local p
-    p=$(jq -r '.protocol // empty' "$1" 2>/dev/null) || return 1
-    if [ "$KNS_ENGINE" = xray ]; then [ "$p" = vless-xhttp ]; else [ "$p" != vless-xhttp ]; fi
+    jq -e --arg engine "$KNS_ENGINE" '
+      if .runtimeId == "onebox-xray" or .inbound.streamSettings.network == "xhttp"
+      then $engine == "xray" and .protocol == "vless-xhttp"
+      else $engine == "sing-box" end' "$1" >/dev/null 2>&1
 }
 
 kns_tx_begin() { if [ "$KNS_ENGINE" = xray ]; then xray_tx_begin; else backup_config; fi; }
@@ -6642,8 +6559,27 @@ kns_xray_secrets_save() {
     fi
 }
 
+kns_mi_encryption() {
+    if [ "$2" = none ]; then printf 'none\n'; return; fi
+    local enc
+    enc=$(awk -F"'" -v key="VLESS_ENC_$1=" '$1==key {print $2}' "$SECRETS_FILE") || return 1
+    [[ $enc == mlkem768x25519plus.* && ${enc%.*.*} == "${2%.*.*}" ]] || return 1
+    printf '%s\n' "$enc"
+}
+
+kns_mi_secrets_save() {
+    local pub enc
+    pub=$(jq -er '.tls.publicKey' <<< "$1") || return 1
+    enc=$(jq -er '.encryption' <<< "$1") || return 1
+    save_secret "REALITY_PUB_$2" "$pub" && save_secret "VLESS_ENC_$2" "$enc"
+}
+
 kns_engine_remove_state() {
-    [ "$KNS_ENGINE" = xray ] || return 0
+    if [ "$KNS_ENGINE" = sing-box ]; then
+        jq -e '.protocol=="vless-xhttp" and .enabled!=false' "$KNS_INSTANCE_FILE" >/dev/null || return 0
+        remove_secret "REALITY_PUB_$1" && remove_secret "VLESS_ENC_$1"
+        return $?
+    fi
     load_secrets || return 1
     remove_secret "XRAY_PUB_$1" && remove_secret "XRAY_ENC_$1"
 }
@@ -6791,7 +6727,7 @@ kns_update_xray_kernel() {
 
 kns_schema() {
     cat <<EOF
-{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"runtimes":[{"engine":"sing-box","id":"onebox-main"},{"engine":"xray","id":"onebox-xray"}],"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]},"vless-xhttp":{"transports":["tcp"],"security":"reality","runtime":"onebox-xray"}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native","xhttpPath":"optional vless-xhttp path, default random","xhttpMode":"optional vless-xhttp mode auto, packet-up, stream-up or stream-one; default auto","paddingBytes":"optional vless-xhttp xPaddingBytes N, MIN-MAX or off; default 100-1000","encryption":"optional vless-xhttp VLESS Encryption none, native, xorpub or random; default native","encryptionAuth":"optional vless-xhttp encryption authentication x25519 or mlkem768; default x25519"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable release of the runtime kernel (sing-box or xray); instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
+{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"runtimes":[{"engine":"sing-box","id":"onebox-main"},{"engine":"xray","id":"onebox-xray"}],"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]},"vless-xhttp":{"transports":["tcp"],"security":"reality","runtime":"onebox-main"}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native","xhttpPath":"optional vless-xhttp path, default random","xhttpMode":"optional vless-xhttp mode auto, packet-up, stream-up or stream-one; default auto","paddingBytes":"optional vless-xhttp xPaddingBytes N, MIN-MAX or off; default 100-1000","encryption":"optional vless-xhttp VLESS Encryption none, native, xorpub or random; default native","encryptionAuth":"optional vless-xhttp encryption authentication x25519 or mlkem768; default x25519"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable release of the runtime kernel (sing-box or xray); instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
 EOF
 }
 
@@ -6836,12 +6772,14 @@ kns_discover_singbox() {
     if [ -z "$real_domain" ] && [ -s "$CERT_DIR/real.cer" ]; then
         onebox_certificate_domain "$CERT_DIR/real.cer" && real_domain="$KNS_CERT_COMMON_NAME"
     fi
-    while IFS= read -r port; do
+    local tr dec
+    while IFS=$'\t' read -r port tr dec; do
         [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+        if [ "$tr" = xhttp ]; then kns_mi_encryption "$port" "$dec" >/dev/null || continue; fi
         pub_var="REALITY_PUB_${port}"; pub=${!pub_var:-}
         [ -n "$pub" ] || continue
         reality_ports+=("$port")
-    done < <(jq -r '.inbounds[]? | select(.type == "vless" and .tls.reality.enabled == true) | .listen_port // empty' "$CONFIG_FILE")
+    done < <(jq -r '.inbounds[]? | select(.type == "vless" and .tls.reality.enabled == true) | [.listen_port,(.transport.type // "tcp"),(.decryption // "none")] | @tsv' "$CONFIG_FILE")
     for port in "${reality_ports[@]}"; do
         public_key_ports+="${separator}${port}"
         separator=,
@@ -6871,7 +6809,7 @@ kns_discover_singbox() {
         elif $type == "tuic" then (($users|length) == 1 and (($users[0].uuid // "")|test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) and (($users[0].password // "")|length) > 0 and ($port > 0))
         else false end) as $credentialShape |
        (($inbound.listen // "::") as $listenAddr |
-        {tag:$inbound.tag,protocol:$type,listen:{port:(if ($port|type)=="number" then $port else 0 end),address:$listenAddr,transport:$transport},managed:$managed,
+        {tag:$inbound.tag,protocol:(if $type == "vless" and $inbound.transport.type == "xhttp" then "vless-xhttp" else $type end),listen:{port:(if ($port|type)=="number" then $port else 0 end),address:$listenAddr,transport:$transport},managed:$managed,
          importable:($credentialShape and ($managed|not) and ($hopping|not) and ($inbound.tag|test("^[A-Za-z0-9._:-]{1,128}$")) and ((["::","0.0.0.0"] | index($listenAddr)) != null) and ($type == "shadowsocks" or $sni != "")),
          options:{security:$optionSecurity,sni:$sni,method:($inbound.method // "")},
          reason:(if $managed then "already_managed" elif $hopping then "port_hopping_requires_onebox" elif (["::","0.0.0.0"] | index($listenAddr)) == null then "unsupported_listen_address" elif (($inbound.tag|test("^[A-Za-z0-9._:-]{1,128}$"))|not) then "invalid_tag" elif (["vless","hysteria2","tuic","anytls","shadowsocks"] | index($type)) == null then "unsupported_protocol" elif ($users|length) > 1 then "multiple_users" elif $type != "shadowsocks" and $sni == "" then "missing_sni" elif $credentialShape then "" else "unsupported_or_incomplete_config" end)})]
@@ -6933,7 +6871,8 @@ kns_status_preview() {
 kns_status() {
     local file="$KNS_INSTANCE_FILE" tag port service health=L0 installed=false enabled=false config_present=false manifest_enabled=false preview
     [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_result status "$KNS_INSTANCE_ID" false false not_installed unknown; return 0; }
-    jq -e '.protocol == "vless-xhttp"' "$file" >/dev/null 2>&1 && kns_set_engine xray
+    kns_set_engine sing-box
+    kns_manifest_engine_ok "$file" || kns_set_engine xray
     tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     port=$(jq -er '.listen.port | numbers' "$file") || { kns_emit_error invalid_state '实例监听端口无效。'; return 1; }
     manifest_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "true" end' "$file") || return 1
@@ -6950,10 +6889,10 @@ kns_status() {
 }
 
 kns_current_kernel_version() {
-    local output version
-    [ -x /usr/local/lib/onebox/sing-box ] || return 1
-    output=$(/usr/local/lib/onebox/sing-box version 2>/dev/null) || return 1
-    version=$(sed -n '1{s/^sing-box version //; s/[[:space:]].*$//; p;}' <<< "$output")
+    local output version bin="${1:-/usr/local/lib/onebox/sing-box}"
+    [ -x "$bin" ] || return 1
+    output=$("$bin" version 2>/dev/null) || return 1
+    version=$(sed -n '1{s/^sing-box version //; s/^v//; s/[[:space:]].*$//; p;}' <<< "$output")
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || return 1
     printf '%s\n' "$version"
 }
@@ -7027,14 +6966,14 @@ kns_update_script() {
 kns_update_kernel() {
     local requested version previous service_before service_after current
     requested=$(jq -r '.upgrade.version' "$KNS_REQUEST_FILE") || return 1
-    [ "$requested" = latest ] || { kns_emit_error invalid_request 'KNS 只接受经过确认的稳定版 latest 目标。'; return 1; }
+    [ "$requested" = latest ] || { kns_emit_error invalid_request 'KNS 只接受经过确认的 MiChongs latest 目标。'; return 1; }
     previous=$(kns_current_kernel_version) || { kns_emit_error kernel_version_unavailable '无法读取当前 sing-box 内核版本。'; return 1; }
     service_before=$(managed_service_state onebox 2>/dev/null) || { kns_emit_error service_state_unavailable '无法核实 OneBox 共享服务状态。'; return 1; }
     case "$service_before" in active) service_before=active ;; inactive|stopped) service_before=inactive ;; *) kns_emit_error service_state_unavailable 'OneBox 共享服务状态不明确，拒绝升级。'; return 1 ;; esac
     version=$(get_latest_version) || version=''
-    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { kns_emit_error latest_version_unavailable '无法取得有效的 sing-box 稳定版版本号。'; return 1; }
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { kns_emit_error latest_version_unavailable '无法取得有效的 MiChongs sing-box 版本号。'; return 1; }
     if [ "$version" != "$previous" ]; then
-        KNS_REQUIRE_KERNEL_DIGEST=1 install_kernel "$version" preserve || { kns_emit_error kernel_upgrade_failed 'sing-box 升级失败；OneBox 更新器已尝试恢复旧内核与配置，请核查机器状态。'; return 1; }
+        install_kernel "$version" preserve || { kns_emit_error kernel_upgrade_failed 'sing-box 升级失败；OneBox 更新器已尝试恢复旧内核与配置，请核查机器状态。'; return 1; }
     fi
     current=$(kns_current_kernel_version) || { kns_emit_error kernel_version_unavailable '升级后无法读取 sing-box 内核版本。'; return 1; }
     service_after=$(managed_service_state onebox 2>/dev/null) || service_after=unknown
@@ -7064,7 +7003,7 @@ kns_request_validate() {
       (.jobId | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) and
       (.machineUuid | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) and
       (.idempotencyKey | type == "string" and test("^[A-Za-z0-9._:-]{1,256}$")) and
-      (.runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and (.engine == "sing-box" or .engine == "xray") and (.id | type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))) and
+      (.runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and ((has("engine") | not) or .engine == "sing-box" or .engine == "xray") and (.id | type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))) and
       (if $action == "update-script" then
          .instance == null and ((.upgrade // {}) | type == "object" and ((keys - ["scriptSha256"]) | length == 0) and ((.scriptSha256 // "") | type == "string" and test("^([0-9a-f]{64})?$")))
        elif $action == "update-kernel" then
@@ -7136,8 +7075,13 @@ kns_request_validate() {
     case "$KNS_COMMAND" in update-script|update-kernel) return 0 ;; esac
     case "$KNS_LISTEN_ADDR" in '::'|'0.0.0.0'|'127.0.0.1'|'::1') ;; *) kns_emit_error invalid_request 'listen.address 仅允许 ::、0.0.0.0、127.0.0.1 或 ::1。'; return 1 ;; esac
     case "$KNS_ENGINE:$KNS_PROTOCOL" in
-      xray:vless-xhttp) ;;
-      xray:*|*:vless-xhttp) kns_emit_error unsupported_protocol '协议与运行时不匹配。'; return 1 ;;
+      xray:vless-xhttp)
+        case "$KNS_COMMAND" in
+          install|reconfigure|reinstall)
+            [ -f "$KNS_INSTANCE_FILE" ] && kns_manifest_engine_ok "$KNS_INSTANCE_FILE" || { kns_emit_error unsupported_protocol 'Xray 仅用于管理已有节点，新建 XHTTP 请使用 sing-box。'; return 1; } ;;
+        esac ;;
+      xray:*) kns_emit_error unsupported_protocol '协议与运行时不匹配。'; return 1 ;;
+      sing-box:vless-xhttp) [ "$KNS_RUNTIME_ID" = onebox-main ] || { kns_emit_error invalid_request 'sing-box XHTTP 运行时必须为 onebox-main。'; return 1; } ;;
     esac
     case "$KNS_PROTOCOL:$KNS_SECURITY:$KNS_NETWORK" in
       vless:reality:tcp|vless-xhttp:reality:tcp) ;;
@@ -7210,7 +7154,7 @@ kns_request_validate() {
 
 kns_prepare_certificate() {
     KNS_CERT=""; KNS_KEY=""
-    case "$KNS_PROTOCOL:$KNS_SECURITY" in vless:*|shadowsocks:*|anytls:reality) KNS_CERT_SECURE=true; return 0 ;; esac
+    case "$KNS_PROTOCOL:$KNS_SECURITY" in vless:*|vless-xhttp:*|shadowsocks:*|anytls:reality) KNS_CERT_SECURE=true; return 0 ;; esac
     command -v openssl >/dev/null 2>&1 || return 1
     if [ -s "$CERT_DIR/real.cer" ] && [ -s "$CERT_DIR/real.key" ] &&
        [ ! -L "$CERT_DIR/real.cer" ] && [ ! -L "$CERT_DIR/real.key" ] &&
@@ -7266,9 +7210,48 @@ kns_anytls_reality_material() {
     KNS_CLIENT=$(jq -cn --arg pass "$password" --arg sni "$KNS_SNI" --arg pub "$public_key" --arg sid "$short_id" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{password:$pass},tls:{enabled:true,security:"reality",server_name:$sni,public_key:$pub,short_id:$sid,alpn:$alpn}}') || return 1
 }
 
+# Extend the sing-box Reality inbound, retaining the KNS XHTTP callback format.
+kns_mi_xhttp() {
+    /usr/local/lib/onebox/sing-box version | grep -w with_xhttp >/dev/null || { echo '当前内核不支持 XHTTP，请先升级到 MiChongs。' >&2; return 1; }
+    local path="$KNS_XHTTP_PATH" pad="$KNS_PADDING" dec=none enc=none auth=x25519 keys idx=1
+    [ -n "$path" ] || path=$(kns_previous_value vless-xhttp '.inbound.transport.path' || :)
+    [ -n "$path" ] || path="/$(/usr/local/lib/onebox/sing-box generate rand --hex 4)" || return 1
+    [ "$pad" != off ] || pad=''
+    if [ "$KNS_ENC_MODE" != none ]; then
+        dec=$(kns_previous_value vless-xhttp '.inbound.decryption' || :)
+        enc=$(kns_previous_value vless-xhttp '.client.encryption' || :)
+        [ "${#enc}" -le 500 ] || auth=mlkem768
+        if [[ $dec != mlkem768x25519plus.${KNS_ENC_MODE}.* || $enc != mlkem768x25519plus.${KNS_ENC_MODE}.* || $auth != "$KNS_ENC_AUTH" ]]; then
+            keys=$(/usr/local/lib/onebox/sing-box generate vless-encryption) || return 1
+            [ "$KNS_ENC_AUTH" != mlkem768 ] || idx=2
+            dec=$(awk -F'"' -v i="$idx" '$2=="decryption" && ++n==i {print $4}' <<< "$keys")
+            enc=$(awk -F'"' -v i="$idx" '$2=="encryption" && ++n==i {print $4}' <<< "$keys")
+            [[ $dec == mlkem768x25519plus.native.* && $enc == mlkem768x25519plus.native.* ]] || return 1
+            dec=${dec/.native./.${KNS_ENC_MODE}.}
+            enc=${enc/.native./.${KNS_ENC_MODE}.}
+        fi
+    fi
+    KNS_INBOUND=$(jq -c --arg path "$path" --arg mode "$KNS_XHTTP_MODE" --arg pad "$pad" --arg dec "$dec" '
+      .decryption=$dec | .transport={type:"xhttp",path:$path,mode:$mode}
+      | if $pad!="" then .transport.x_padding_bytes=$pad else . end
+      | if .users[0].flow=="" then del(.users[0].flow) else . end' <<< "$KNS_INBOUND") || return 1
+    KNS_CLIENT_PROTOCOL=vless-xhttp
+    kns_mi_client "$KNS_INBOUND" "$(jq -r '.tls.public_key' <<< "$KNS_CLIENT")" "$enc"
+}
+
+kns_mi_client() {
+    KNS_CLIENT=$(jq -c --arg id "$KNS_INSTANCE_ID" --arg pub "$2" --arg enc "$3" --arg sni "$KNS_SNI" '
+      {id:$id,protocol:"vless-xhttp",listen:{port:.listen_port,transport:"tcp"},
+       tls:{security:"reality",sni:$sni,publicKey:$pub,shortId:.tls.reality.short_id[0]},
+       credential:({type:"uuid",value:.users[0].uuid} + (if (.users[0].flow // "")!="" then {flow:.users[0].flow} else {} end)),
+       transport:({type:"xhttp",path:.transport.path,mode:(.transport.mode // "auto")} +
+         (if .transport.x_padding_bytes then {xPaddingBytes:(.transport.x_padding_bytes|tostring)} else {} end)),
+       encryption:$enc,resources:[{type:"configFragment",id:$id,owned:true,shared:false}]}' <<< "$1") || return 1
+}
+
 kns_generate_node() {
     local uuid password keys private_key public_key short_id tag="$KNS_TAG" port="$KNS_LISTEN_PORT"
-    if [ "$KNS_PROTOCOL" = vless-xhttp ]; then kns_generate_xray_node; return $?; fi
+    if [ "$KNS_ENGINE" = xray ]; then kns_generate_xray_node; return $?; fi
     KNS_CERT_SECURE=true
     kns_prepare_certificate || return 1
     if [ -n "$KNS_ALLOW_INSECURE" ]; then KNS_CLIENT_INSECURE="$KNS_ALLOW_INSECURE"; else [ "$KNS_CERT_SECURE" = true ] && KNS_CLIENT_INSECURE=false || KNS_CLIENT_INSECURE=true; fi
@@ -7280,11 +7263,11 @@ kns_generate_node() {
         esac
     fi
     case "$KNS_PROTOCOL" in
-      vless)
-        uuid=$(kns_previous_value vless '.client.credential.value') || uuid=$(/usr/local/lib/onebox/sing-box generate uuid 2>/dev/null) || return 1
-        private_key=$(kns_previous_value vless '.inbound.tls.reality.private_key' || :)
-        public_key=$(kns_previous_value vless '.client.tls.publicKey' || :)
-        short_id=$(kns_previous_value vless '.client.tls.shortId' || :)
+      vless|vless-xhttp)
+        uuid=$(kns_previous_value "$KNS_PROTOCOL" '.client.credential.value') || uuid=$(/usr/local/lib/onebox/sing-box generate uuid 2>/dev/null) || return 1
+        private_key=$(kns_previous_value "$KNS_PROTOCOL" '.inbound.tls.reality.private_key' || :)
+        public_key=$(kns_previous_value "$KNS_PROTOCOL" '.client.tls.publicKey' || :)
+        short_id=$(kns_previous_value "$KNS_PROTOCOL" '.client.tls.shortId' || :)
         if [ -z "$private_key" ] || [ -z "$public_key" ] || [ -z "$short_id" ]; then
             keys=$(/usr/local/lib/onebox/sing-box generate reality-keypair 2>/dev/null) || return 1
             private_key=$(printf '%s\n' "$keys" | awk -F': ' '$1=="PrivateKey" {print $2}')
@@ -7294,6 +7277,7 @@ kns_generate_node() {
         [ -n "$private_key" ] && [ -n "$public_key" ] && [ -n "$short_id" ] || return 1
         KNS_INBOUND=$(jq -cn --arg tag "$tag" --arg addr "$KNS_LISTEN_ADDR" --arg uuid "$uuid" --arg sni "$KNS_SNI" --arg pk "$private_key" --arg sid "$short_id" --arg flow "$KNS_FLOW" --argjson alpn "$KNS_ALPN_EFFECTIVE" --arg hs "$KNS_HANDSHAKE_SERVER" --argjson hp "$KNS_HANDSHAKE_PORT" --argjson p "$port" '{type:"vless",tag:$tag,listen:$addr,listen_port:$p,users:[{uuid:$uuid,flow:$flow}],tls:{enabled:true,server_name:$sni,alpn:$alpn,reality:{enabled:true,handshake:{server:(if $hs == "" then $sni else $hs end),server_port:$hp},private_key:$pk,short_id:[$sid]}}}') || return 1
         KNS_CLIENT=$(jq -cn --arg uuid "$uuid" --arg sni "$KNS_SNI" --arg pub "$public_key" --arg sid "$short_id" --arg flow "$KNS_FLOW" --argjson alpn "$KNS_ALPN_EFFECTIVE" '{credentials:{uuid:$uuid,flow:$flow},tls:{enabled:true,security:"reality",server_name:$sni,public_key:$pub,short_id:$sid,alpn:$alpn}}') || return 1
+        if [ "$KNS_PROTOCOL" = vless-xhttp ]; then kns_mi_xhttp; return $?; fi
         ;;
       hysteria2)
         password=$(kns_previous_value hysteria2 '.client.credential.value') || password=$(/usr/local/lib/onebox/sing-box generate rand --hex 16 2>/dev/null) || return 1
@@ -7390,6 +7374,7 @@ kns_require_no_hopping() {
 
 kns_claim_legacy_from_manifest() {
     local tag legacy inbound matches_request port transport
+    kns_manifest_engine_ok "$KNS_INSTANCE_FILE" || { kns_emit_error instance_conflict '实例属于另一个运行时。'; return 1; }
     tag=$(jq -er '.tag | strings' "$KNS_INSTANCE_FILE") || { kns_emit_error invalid_state '接管实例登记文件无效。'; return 1; }
     [ "$KNS_ENGINE" = xray ] || kns_require_no_hopping "$tag" "$KNS_LEGACY_TAG" || return 1
     legacy=$(jq -er '.client.legacyTag | strings' "$KNS_INSTANCE_FILE") || { kns_emit_error invalid_state '接管实例缺少原始节点标识。'; return 1; }
@@ -7549,6 +7534,7 @@ kns_import_legacy() {
     case "$type" in
       vless)
         [ "$(jq -r '.tls.reality.enabled // false' <<< "$inbound")" = true ] && [ "$(jq -r '.transport.type // "tcp"' <<< "$inbound")" != ws ] || { kns_emit_error unsupported_legacy_node '仅支持导入 VLESS Reality，不支持 WS/Argo。'; return 1; }
+        if jq -e '.transport.type=="xhttp"' <<< "$inbound" >/dev/null; then type=vless-xhttp; fi
         transport=tcp; security=reality ;;
       hysteria2) transport=udp ;;
       tuic) transport=udp ;;
@@ -7586,12 +7572,19 @@ kns_import_legacy() {
     local alpn_json
     alpn_json=$(jq -c '.tls.alpn // []' <<< "$inbound") || return 1
     case "$type" in
-      vless)
+      vless|vless-xhttp)
         [[ "$uuid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { kns_emit_error invalid_legacy_node '历史 VLESS UUID 无效。'; return 1; }
         [ -n "$short_id" ] || { kns_emit_error invalid_legacy_node '历史 Reality Short ID 缺失。'; return 1; }
         pub_var="REALITY_PUB_${port}"; public_key=${!pub_var:-}
         [ -n "$public_key" ] || { kns_emit_error invalid_legacy_node '历史 Reality 公钥未保存在 OneBox secrets 文件。'; return 1; }
-        KNS_CLIENT=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg tag "$KNS_LEGACY_TAG" --arg uuid "$uuid" --arg flow "${flow:-xtls-rprx-vision}" --arg sni "$sni" --arg pub "$public_key" --arg sid "$short_id" --argjson port "$port" --argjson alpn "$alpn_json" --arg transport "$transport" '{id:$id,legacyTag:$tag,protocol:"vless",listen:{port:$port,transport:$transport},tls:{security:"reality",sni:$sni,publicKey:$pub,shortId:$sid,alpn:$alpn},credential:{type:"uuid",value:$uuid,flow:$flow},resources:[{type:"legacyConfigFragment",id:$tag,owned:false,shared:true}]}') || return 1 ;;
+        if [ "$type" = vless-xhttp ]; then
+            local enc
+            enc=$(kns_mi_encryption "$port" "$(jq -r '.decryption // "none"' <<< "$inbound")") || { kns_emit_error invalid_legacy_node 'XHTTP 客户端 encryption 缺失或不匹配。'; return 1; }
+            kns_mi_client "$inbound" "$public_key" "$enc" || return 1
+            KNS_CLIENT=$(jq -c --arg tag "$KNS_LEGACY_TAG" '.legacyTag=$tag | .resources=[{type:"legacyConfigFragment",id:$tag,owned:false,shared:true}]' <<< "$KNS_CLIENT") || return 1
+        else
+            KNS_CLIENT=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg tag "$KNS_LEGACY_TAG" --arg uuid "$uuid" --arg flow "${flow:-xtls-rprx-vision}" --arg sni "$sni" --arg pub "$public_key" --arg sid "$short_id" --argjson port "$port" --argjson alpn "$alpn_json" --arg transport "$transport" '{id:$id,legacyTag:$tag,protocol:"vless",listen:{port:$port,transport:$transport},tls:{security:"reality",sni:$sni,publicKey:$pub,shortId:$sid,alpn:$alpn},credential:{type:"uuid",value:$uuid,flow:$flow},resources:[{type:"legacyConfigFragment",id:$tag,owned:false,shared:true}]}') || return 1
+        fi ;;
       tuic)
         [[ "$uuid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] && [ -n "$password" ] || { kns_emit_error invalid_legacy_node '历史 TUIC 凭据缺失或无效。'; return 1; }
         KNS_CLIENT=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg tag "$KNS_LEGACY_TAG" --arg uuid "$uuid" --arg password "$password" --arg sni "$sni" --argjson port "$port" --argjson alpn "$alpn_json" --argjson insecure "$allow_insecure" --arg transport "$transport" '{id:$id,legacyTag:$tag,protocol:"tuic",listen:{port:$port,transport:$transport},tls:{security:"tls",sni:$sni,alpn:$alpn,allowInsecure:$insecure},credential:{type:"uuid_password",uuid:$uuid,password:$password},resources:[{type:"legacyConfigFragment",id:$tag,owned:false,shared:true}]}') || return 1 ;;
@@ -7668,7 +7661,7 @@ kns_apply() {
     if [ "$KNS_NETWORK" != tcp ] && hopping_port_reserved "$KNS_LISTEN_PORT"; then
         kns_emit_error port_in_use '监听端口位于 OneBox 已保留的 UDP 跳跃范围内。'; return 1
     fi
-    request_hash=$(jq -cS '{machineUuid,runtime,instance}' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算请求摘要。'; return 1; }
+    request_hash=$(jq -cS '{machineUuid,runtime,instance} | .runtime.engine //= "sing-box"' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算请求摘要。'; return 1; }
     if [ -f "$KNS_INSTANCE_FILE" ]; then
         kns_manifest_engine_ok "$KNS_INSTANCE_FILE" || { kns_emit_error instance_conflict '实例属于另一个运行时，不能跨内核重配置。'; return 1; }
         old_tag=$(jq -er '.tag' "$KNS_INSTANCE_FILE") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
@@ -7726,6 +7719,13 @@ kns_apply() {
         fi
         if [ "$KNS_ENGINE" = xray ]; then
             kns_xray_secrets_save "${old_port:-}" || { kns_restore; kns_emit_error state_write_failed '无法保存 Xray 节点密钥记录。'; return 1; }
+        else
+            if [ -n "$old_port" ]; then
+                kns_engine_remove_state "$old_port" || { kns_restore; kns_emit_error state_write_failed '无法移除旧节点密钥记录。'; return 1; }
+            fi
+            if [ "$KNS_CLIENT_PROTOCOL" = vless-xhttp ]; then
+                kns_mi_secrets_save "$KNS_CLIENT" "$KNS_LISTEN_PORT" || { kns_restore; kns_emit_error state_write_failed '无法保存 XHTTP 密钥记录。'; return 1; }
+            fi
         fi
         kns_cfg_apply '.inbounds = ([.inbounds[] | select(.tag != $tag)] + [$inbound])' --arg tag "$KNS_TAG" --argjson inbound "$KNS_INBOUND" || { kns_restore; kns_emit_error config_invalid '生成或写入 sing-box 配置失败，已尝试回滚。'; return 1; }
         if ! kns_reload; then
@@ -7778,7 +7778,7 @@ kns_uninstall() {
     [ -n "$type" ] && [ "$port" != null ] && [ -n "$network" ] || { kns_emit_error not_found '实例清单存在，但缺少有效的监听信息。'; return 1; }
     kns_tx_begin || { kns_emit_error transaction_failed '无法创建卸载事务备份。'; return 1; }
     kns_cfg_apply 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { kns_restore; kns_emit_error config_invalid '移除目标节点配置失败，已尝试回滚。'; return 1; }
-    kns_engine_remove_state "$port" || { kns_restore; kns_emit_error state_write_failed '无法清理 Xray 节点密钥记录。'; return 1; }
+    kns_engine_remove_state "$port" || { kns_restore; kns_emit_error state_write_failed '无法清理节点密钥记录。'; return 1; }
     rm -f -- "$file" || { kns_restore; kns_emit_error state_write_failed '移除实例登记文件失败，已尝试回滚。'; return 1; }
     rm -f -- "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.key" || { kns_restore; kns_emit_error state_write_failed '移除实例证书失败，已尝试回滚。'; return 1; }
     if ! kns_reload; then
@@ -7830,6 +7830,10 @@ kns_toggle() {
         fi
     fi
     kns_tx_begin || { kns_emit_error transaction_failed '无法创建配置和实例状态备份。'; return 1; }
+    if [ "$KNS_ENGINE" = sing-box ] && jq -e '.protocol=="vless-xhttp"' "$file" >/dev/null; then
+        if [ "$KNS_COMMAND" = disable ]; then kns_engine_remove_state "$port"
+        else kns_mi_secrets_save "$(jq -c '.client' "$file")" "$port"; fi || { kns_restore; kns_emit_error state_write_failed '无法更新 XHTTP 密钥记录。'; return 1; }
+    fi
     if [ "$KNS_COMMAND" = disable ]; then
         kns_cfg_apply 'del(.inbounds[] | select(.tag == $tag))' --arg tag "$tag" || { kns_restore; kns_emit_error config_invalid '停用目标实例失败，已尝试回滚。'; return 1; }
         updated=false
@@ -7888,7 +7892,7 @@ kns_dispatch() {
         require_config readonly || { kns_emit_error onebox_not_installed 'OneBox 配置不存在或不可读。'; return 1; }
         kns_update_script ;;
       update-kernel)
-        ensure_deps jq curl wget tar gzip sha256sum || { kns_emit_error missing_dependency 'sing-box 内核升级需要 jq、curl/wget、tar、gzip 和 sha256sum。'; return 1; }
+        ensure_deps jq curl wget tar gzip sha256sum ss || { kns_emit_error missing_dependency 'sing-box 内核升级需要 jq、curl/wget、tar、gzip、sha256sum 和 ss。'; return 1; }
         kns_request_validate || return 1
         require_config || { kns_emit_error onebox_not_installed 'OneBox 配置不存在。'; return 1; }
         if [ "$KNS_ENGINE" = xray ]; then kns_update_xray_kernel; else kns_update_kernel; fi ;;
@@ -8116,15 +8120,6 @@ menu_action_dispatch() {
             CLI_STRATEGY="$2"
             require_config && cli_outbound ;;
         uninstall) uninstall_all confirmed ;;
-        xray-add)
-            ensure_deps curl wget jq tar gzip openssl ss sha256sum base64 flock unzip || return 1
-            mkdir -p "$CONFIG_DIR" && chmod 700 "$CONFIG_DIR" || return 1
-            if ! xray_ok; then cli_update_xray || return 1; fi
-            init_xray_config || return 1
-            if [ ! -x /usr/local/bin/onebox ]; then
-                prepare_script_path "${BASH_SOURCE[0]}" && fetch_script "$ONEBOX_SELF" || return 1
-            fi
-            add_xray_node ;;
         xray-delete)
             ensure_deps jq || return 1
             xray_has_tag "$2" || { printf '[错误] 未找到 Xray 节点：%s\n' "$2" >&2; return 1; }
@@ -8147,7 +8142,6 @@ cli_dispatch() {
         add)
             printf '%s\n' '免责声明：仅供学习与技术研究，请遵守适用法律法规，在获得授权的环境中使用；使用风险由使用者承担。'
             if [ "$CLI_PROTOCOL_INDEX" = 5 ] && [ -z "$CF_ARCH" ]; then echo '[错误] 此架构暂不支持 cloudflared。' >&2; return 3; fi
-            if [ "$CLI_PROTOCOL_INDEX" = 7 ]; then cli_add_xray; return $?; fi
             init_base || return 1
             fetch_script "$ONEBOX_SELF" || return 1
             add_config ;;
@@ -8214,7 +8208,7 @@ cli_dispatch() {
                 start|restart) restart_service ;;
                 stop) stop_sing_box_if_present ;;
                 update)
-                    ensure_deps curl wget tar gzip sha256sum || return 1
+                    ensure_deps jq curl wget tar gzip sha256sum ss || return 1
                     version="$CLI_VERSION"
                     [ "$version" != latest ] || version=$(get_latest_version)
                     [ -n "$version" ] || { echo '[错误] 无法取得最新版本；请指定 --version。' >&2; return 1; }

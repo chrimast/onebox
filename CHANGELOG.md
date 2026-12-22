@@ -2,6 +2,10 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.20] - 2026-12-22
+
+- 使用 MiChongs sing-box 安装和升级内核；新建 XHTTP Reality 节点支持 ENC、Vision 和 Padding，保留旧 Xray 管理。KNS 留空 SNI 时按节点出口地区优选，手动指定优先。
+
 ## [1.0.19] - 2026-12-08
 
 - KNS adapter: AnyTLS accepts `security: "reality"`. No domain or certificate is needed: OneBox generates the Reality key pair and short ID (kept across reconfigure), picks a Reality SNI automatically when none is given, and writes a sing-box `anytls` inbound with `tls.reality`. `handshakeServer` and `handshakePort` work as for VLESS. Switching one instance between TLS and Reality removes the old self-signed certificate. Other protocols reject `security: "reality"`; discovery does not offer a Reality AnyTLS inbound for import.

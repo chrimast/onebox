@@ -8,7 +8,7 @@
 <a href="#notice"><img alt="Bash 4 及以上" src="https://img.shields.io/badge/Bash-4%2B-4EAA25?style=flat-square&logo=gnubash&logoColor=white"></a>
 <a href="#notice"><img alt="Linux，systemd 或 OpenRC" src="https://img.shields.io/badge/Linux-systemd%20%7C%20OpenRC-333?style=flat-square&logo=linux&logoColor=white"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0d9488?style=flat-square&logo=opensourceinitiative&logoColor=white"></a>
-<a href="#kns-adapter"><img alt="KNS Adapter 1.8.0" src="https://img.shields.io/badge/KNS%20Adapter-1.8.0-6f42c1?style=flat-square"></a>
+<a href="#kns-adapter"><img alt="KNS Adapter 1.9.0" src="https://img.shields.io/badge/KNS%20Adapter-1.9.0-6f42c1?style=flat-square"></a>
 
 [🚀 安装](#quick-install) · [➕ 节点](#add-node) · [🧭 SNI](#reality-sni) · [🔐 证书](#certificates) · [☁️ Argo](#argo) · [🔌 KNS](#kns-adapter) · [🧰 管理](#management) · [🧹 卸载](#uninstall)
 
@@ -41,7 +41,7 @@ flowchart LR
 
 以 root 运行。指定命令后自动进入无交互模式，也可附加 `--non-interactive`（`-n`）。安装脚本会自动安装 Bash 和执行安装操作所需的依赖。`status`、`doctor`、`logs` 为只读查看，缺少所需工具时会提示，不会安装依赖。
 
-支持使用 apt、apk、dnf/yum、zypper、pacman 的 Debian/Ubuntu、Alpine、RHEL/Rocky/AlmaLinux/Fedora、openSUSE、Arch 等常见 Linux。需要**正在运行的 systemd 或 OpenRC**；无 init 的 Docker/WSL、其他 init、未知包管理器或架构会报错退出。支持 x86_64、ARM64、x86、ARMv6/v7、riscv64、s390x、ppc64le；具体版本必须提供对应官方发行包，Argo 仅支持前五类架构。Alpine 优先使用官方 musl 包。
+支持使用 apt、apk、dnf/yum、zypper、pacman 的 Debian/Ubuntu、Alpine、RHEL/Rocky/AlmaLinux/Fedora、openSUSE、Arch 等常见 Linux。需要**正在运行的 systemd 或 OpenRC**；无 init 的 Docker/WSL、其他 init、未知包管理器或架构会报错退出。支持 x86_64、ARM64、x86、ARMv6/v7、riscv64、s390x、ppc64le；具体版本必须提供对应架构的发行包，Argo 仅支持前五类架构。Alpine 优先使用 musl 包。
 
 <a id="quick-install"></a>
 ## 🚀 交互式一键安装（推荐）
@@ -92,9 +92,13 @@ sh install.sh add --protocol reality --port 443 --non-interactive
 # 只安装管理脚本和内核，不添加节点
 sh install.sh install --non-interactive
 
-# 指定 sing-box 版本；不指定则安装最新稳定版
-sh install.sh install --version 1.14.3
+# 首次安装时指定 MiChongs 完整版本号，可带 v 前缀
+sh install.sh install --version 1.15.0-beta.4-xiaobaf14g.3
 ```
+
+sing-box 默认从 [MiChongs Releases](https://github.com/MiChongs/sing-box/releases) 最近 5 个发行版中选取首个匹配本机架构的版本，**包括预发布版**。指定版本时直接查对应标签。下载前用 `jq` 读取 GitHub 发行信息，下载后用 `sha256sum` 校验；缺少摘要或校验失败就停止，不切回其他源。
+
+旧版 OneBox 同机升级无需卸载。使用新版脚本执行 `sh install.sh update`，或在管理脚本已更新后运行 `onebox update`。指定目标可用 `onebox update --version 1.15.0-beta.4-xiaobaf14g.3`。重复执行 `install` 会沿用已有可用内核。升级前用新内核检查配置副本，替换后若启动或核验失败，会尝试恢复旧内核、配置和服务状态。
 
 固定位置：
 
@@ -115,7 +119,7 @@ sh install.sh install --version 1.14.3
 
 | 编号 | 预设 SNI |
 | --- | --- |
-| 1 | `www.cesnet.cz` |
+| 1 | `www.sinet.ad.jp` |
 | 2 | `www.apache.org` |
 | 3 | `www.surf.nl` |
 | 4 | `www.php.net` |
@@ -145,7 +149,7 @@ sh install.sh install --version 1.14.3
 
 通过检查的短链站点（不超过 3 层）优先；同证书链等级内按本地区机构、全球通用站的顺序排列，再按握手耗时排序。全球通用站作为低于本地区机构的回退候选，不会被延迟排序提前。耗时使用 `curl time_appconnect`，包含 DNS、TCP 和 TLS，不是纯 TLS 用时。自动推荐要求目标能返回 HTTP/2 响应，只有 TLS 握手成功而 HTTP 请求异常的站点不会入选。自动检测是 TLS 条件筛选，不能替代真实客户端的 Reality 连接验证；结果只代表服务器当前网络。
 
-无交互模式省略 `SNI` 时自动检测与出口地区匹配的机构和全球通用站，并选择排名第一的站点，不等待输入；`ipwho.is` 查询失败时检测全部地区候选。检测失败或资源不足时自动使用第一个预设 `www.cesnet.cz`，并提示未经本机测速。显式指定 `SNI` 可跳过自动检测；显式指定 `--sni-region all` 可扫描全部地区。
+无交互模式省略 `SNI` 时自动检测与出口地区匹配的机构和全球通用站，并选择排名第一的站点，不等待输入；`ipwho.is` 查询失败时检测全部地区候选。检测失败或资源不足时自动使用第一个预设 `www.sinet.ad.jp`，并提示未经本机测速。显式指定 `SNI` 可跳过自动检测；显式指定 `--sni-region all` 可扫描全部地区。
 
 ```sh
 # 日本地区站点＋全球通用站，自动选择第一名
@@ -164,6 +168,13 @@ onebox add --protocol reality --port 443 \
 
 <a id="add-node"></a>
 ## ➕ 添加节点
+
+新建 XHTTP 节点使用 MiChongs sing-box。已有旧版 sing-box 的机器先更新管理脚本，再执行 `onebox update` 升级内核。旧 Xray 节点继续使用原服务，不自动迁移。
+
+```bash
+onebox add --protocol xhttp-reality --sni www.sinet.ad.jp --enc native --enc-auth mlkem768 --non-interactive
+```
+
 
 以下命令一次添加一个节点，完成后退出。`add` 也会自动安装内核、依赖和固定入口。已有同名节点或端口冲突时返回失败。
 
@@ -255,7 +266,7 @@ onebox cert --cert real --domain node.example.com --validation http --http01-rea
 onebox cert --cert self --sni www.python.org
 ```
 
-自签证书域名默认使用 `www.python.org`，不再使用微软的 `bing.com`。该域名只作为证书 CN 和客户端 SNI 伪装，客户端仍需允许不验证证书；Hysteria2、TUIC、AnyTLS 共用同一份自签证书，因此修改默认值会同时影响这些协议，KNS 发现和导入旧自签节点时也会优先读取证书 CN 而不是猜测域名。需要更换时可改用 `www.kernel.org`、`www.cesnet.cz`、`www.apache.org`、`www.surf.nl` 等已支持 TLS 1.3 和 HTTP/2 的非微软站点；已有自签证书会沿用当前域名，除非重新生成。
+自签证书域名默认使用 `www.python.org`，不再使用微软的 `bing.com`。该域名只作为证书 CN 和客户端 SNI 伪装，客户端仍需允许不验证证书；Hysteria2、TUIC、AnyTLS 共用同一份自签证书，因此修改默认值会同时影响这些协议，KNS 发现和导入旧自签节点时也会优先读取证书 CN 而不是猜测域名。需要更换时可改用 `www.kernel.org`、`www.sinet.ad.jp`、`www.apache.org`、`www.surf.nl` 等已支持 TLS 1.3 和 HTTP/2 的非微软站点；已有自签证书会沿用当前域名，除非重新生成。
 
 同类节点共用一份真实/自签证书。已有证书与 `add` 指定的域名不匹配时会报错；应先确认已有节点的影响，再用 `cert` 更新共享证书。真实证书申请或复用时会安装并检查专属 cron 续期任务；该任务与管理操作共用锁，避免同时修改证书。更换域名后，旧域名中仍指向共享证书文件的续期记录会停用，失败时恢复原记录。续期数据保存在 onebox 专属目录。
 
@@ -289,7 +300,7 @@ onebox add --protocol argo --tag argo-1 --port 18080 \
 <a id="kns-adapter"></a>
 ## 🔌 Komari KNS 适配器
 
-`onebox kns` schema 1 适配器版本为 `1.8.0`，支持历史节点只读发现、只读凭据导入、显式接管，以及 KNS 节点安装/状态/启停/重装/重配置/卸载和 Runtime 维护。`discover` 只返回 tag、协议、监听和可导入性，不返回凭据；`import` 只读取支持的旧节点并交给 KNS 加密保存，不修改 OneBox 配置。`claim` 会把一个受支持的旧入站迁移到 KNS 专属 tag 并写入受限权限的实例清单，保留原协议、端口、凭据和 TLS 配置；配置校验、共享服务重载或一次性 HTTPS 回调失败时会尝试回滚。接管后可通过 KNS 重配置、启停、重装和卸载该实例。接管和卸载都会重载共享 sing-box 服务，可能短暂影响同机其他节点；卸载只删除该 KNS 实例，不会停止或移除共享服务。只读 `status` 返回资源归属、共享引用计数和卸载预览。当前支持单用户 VLESS Reality、Hysteria2、TUIC、AnyTLS 和 Shadowsocks；VLESS WS/Argo、多用户节点和不完整配置会显示为暂不支持。停用或卸载仅在共享配置不再引用对应端口/协议时清理防火墙规则。回调包含协议凭据和 TLS 参数（包括 ALPN）。
+`onebox kns` schema 1 适配器版本为 `1.9.0`，支持历史节点只读发现、只读凭据导入、显式接管，以及 KNS 节点安装/状态/启停/重装/重配置/卸载和 Runtime 维护。`discover` 只返回 tag、协议、监听和可导入性，不返回凭据；`import` 只读取支持的旧节点并交给 KNS 加密保存，不修改 OneBox 配置。`claim` 会把一个受支持的旧入站迁移到 KNS 专属 tag 并写入受限权限的实例清单，保留原协议、端口、凭据和 TLS 配置；配置校验、共享服务重载或一次性 HTTPS 回调失败时会尝试回滚。接管后可通过 KNS 重配置、启停、重装和卸载该实例。接管和卸载都会重载共享 sing-box 服务，可能短暂影响同机其他节点；卸载只删除该 KNS 实例，不会停止或移除共享服务。只读 `status` 返回资源归属、共享引用计数和卸载预览。当前支持单用户 VLESS Reality、Hysteria2、TUIC、AnyTLS 和 Shadowsocks；VLESS WS/Argo、多用户节点和不完整配置会显示为暂不支持。停用或卸载仅在共享配置不再引用对应端口/协议时清理防火墙规则。回调包含协议凭据和 TLS 参数（包括 ALPN）。
 
 小内存或低 PID 限额 LXC 会优先走串行路径：Reality 自动检测按可见 cgroup PID/内存余量调低并发；旧节点发现批量读取端口元数据，避免每个 inbound 单独启动 jq；证书域名优先使用 OneBox secrets/配置，缺失时最多启动一个 openssl 进程读取证书 CN，不再启动多进程管道。内存不设固定 MiB 启动门槛，KNS/OneBox 操作直接执行，真实命令失败时返回实际错误；RAM 余量只用于调节 SNI 扫描并发，资源不足以扫描时 KNS 会回退到预设 SNI。PID 额度仍按操作预检：只读发现/列表至少 3 个可见 PID，旧节点导入至少 5 个，安装、配置变更、启停、接管、卸载、脚本/内核升级及初始化至少 8 个。Linux cgroup 的 `pids.current` 统计内核 task，包含线程，因此 20–30 的总额度还要扣除容器 init、Komari Agent、sing-box 和其他进程/线程。PID 余量是启动前采样，不是预留；其他系统进程仍可能抢占，隐藏的宿主机限制也无法探测。运行仍需要 Bash 4+、jq（导入还需 curl 与支持 `--close` 的 flock），并要求 systemd 或 OpenRC；在无 init 容器或依赖缺失且无法预装的环境中不保证可用。
 
@@ -340,7 +351,7 @@ install -o root -g root -m 0600 /dev/null /run/onebox/kns/requests/job-001.json
 }
 ```
 
-当前支持 VLESS + Reality（TCP）、Hysteria 2（UDP）、TUIC（UDP）、AnyTLS（TCP）、Trojan（TCP）、VMess（TCP）和 Shadowsocks（TCP + UDP）。VLESS 的 `options.security` 固定为 `reality`；需要 TLS 的其他协议须提供有效的 `options.sni`。Shadowsocks 可通过 `options.method` 指定加密方法。可选参数：`alpn`（1–8 个字符串）、`allowInsecure`（布尔）；VLESS 另支持 `flow`、`fingerprint`、`spiderX`、`handshakeServer`、`handshakePort`；Hysteria2 另支持 `upMbps`、`downMbps`、`obfs`、`obfsPassword`；VMess 另支持 `alterId`、`cipher`；TUIC 另支持 `congestionControl`、`udpRelayMode`。
+当前支持 VLESS + Reality（TCP 或 XHTTP，可选 ENC）、Hysteria 2（UDP）、TUIC（UDP）、AnyTLS（TCP）、Trojan（TCP）、VMess（TCP）和 Shadowsocks（TCP + UDP）。VLESS 的 `options.security` 固定为 `reality`；需要 TLS 的其他协议须提供有效的 `options.sni`。Shadowsocks 可通过 `options.method` 指定加密方法。可选参数：`alpn`（1–8 个字符串）、`allowInsecure`（布尔）；VLESS 另支持 `flow`、`fingerprint`、`spiderX`、`handshakeServer`、`handshakePort`；Hysteria2 另支持 `upMbps`、`downMbps`、`obfs`、`obfsPassword`；VMess 另支持 `alterId`、`cipher`；TUIC 另支持 `congestionControl`、`udpRelayMode`。
 
 可选的 `instance.listenAddress` 仅支持 `::`、`0.0.0.0`、`127.0.0.1` 或 `::1`，默认 `::`。它控制本机监听接口；订阅发布使用的公网域名或地址由 Komari 插件另行配置。
 
@@ -371,7 +382,7 @@ onebox stop
 onebox restart
 onebox delete --tag reality-1 --yes
 onebox update
-onebox update --version 1.14.3
+onebox update --version 1.15.0-beta.4-xiaobaf14g.3
 onebox update-script
 onebox outbound --strategy ipv4_only   # 也可 ipv6_only、auto
 onebox bbr                            # 内核不支持或外部配置冲突时返回失败
