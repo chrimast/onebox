@@ -1,4 +1,5 @@
 #!/bin/sh
+# KNS_CAPABILITY_HY2_HOP_V1
 # 免责声明：本项目仅供学习与技术研究，请在获得授权的环境中使用。
 # 使用者应遵守适用法律法规，并自行承担使用产生的风险；本项目按 LICENSE 原样提供。
 # POSIX bootstrap: Alpine/minimal images may not have Bash yet.
@@ -110,7 +111,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.21"
+ONEBOX_SCRIPT_VERSION="1.0.22"
 KNS_ADAPTER_VERSION="1.9.0"
 XRAY_BIN="/usr/local/lib/onebox/xray"
 XRAY_CONFIG_FILE="$CONFIG_DIR/xray.json"
@@ -842,6 +843,7 @@ hopping_setup() {
     {
         printf '#!/usr/bin/env bash\n# Managed by OneBox port hopping v1\numask 077\n'
         printf 'CONFIG_DIR=%q\nCONFIG_FILE=%q\nHOPPING_FILE=%q\n' "$CONFIG_DIR" "$CONFIG_FILE" "$HOPPING_FILE"
+        printf 'JQ_NODE=%q\n' "$JQ_NODE"
         declare -f hopping_load hopping_rules
         printf 'hopping_rules "$@"\n'
     } > "$tmp" || return 1
@@ -902,8 +904,23 @@ hopping_check_available() {
     done <<< "$sockets"
 }
 
+require_unmanaged_tag() {
+    local file
+    for file in "$KNS_INSTANCES_DIR"/*.json; do
+        [ -e "$file" ] || [ -L "$file" ] || continue
+        [ -f "$file" ] && [ ! -L "$file" ] && jq -e --arg tag "$1" '.tag != $tag' "$file" >/dev/null || {
+            printf '[错误] KNS 受管节点或登记异常，拒绝独立修改。\n' >&2; return 1
+        }
+    done
+}
+
 hopping_set() {
-    local tag="$1" range="$2" interval="${3:-30}" file
+    require_unmanaged_tag "$1" || return 1
+    hopping_stage "$@"
+}
+
+hopping_stage() {
+    local tag="$1" range="$2" interval="${3:-30}"
     hopping_load || return 1
     if [ "$range" = off ]; then
         jq -e --arg tag "$tag" 'has($tag)' <<< "$HOPPING_STATE" >/dev/null || return 0
@@ -912,12 +929,7 @@ hopping_set() {
         jq -e --arg tag "$tag" '.inbounds[] | select(.tag == $tag and .type == "hysteria2")' "$CONFIG_FILE" >/dev/null || {
             printf '[错误] 端口跳跃仅支持 Hysteria2 节点。\n' >&2; return 1;
         }
-        for file in "$KNS_INSTANCES_DIR"/*.json; do
-            [ -f "$file" ] || continue
-            if jq -e --arg tag "$tag" '.tag == $tag' "$file" >/dev/null; then
-                printf '[错误] KNS 尚不支持端口跳跃；请使用独立 OneBox 节点。\n' >&2; return 1
-            fi
-        done
+        ensure_deps ss || return 1
         hopping_check_available "$tag" "$range" || return 1
         HOPPING_STATE=$(jq -c --arg tag "$tag" --argjson a "${range%-*}" --argjson b "${range#*-}" --argjson i "$interval" \
             '.[$tag]={start:$a,end:$b,interval:$i}' <<< "$HOPPING_STATE") || return 1
@@ -931,6 +943,7 @@ hopping_set() {
 }
 
 hopping_configure() {
+    require_unmanaged_tag "$1" || return 1
     local tag="$1" range="$2" interval="${3:-30}"
     jq -e --arg tag "$tag" '.inbounds[] | select(.tag == $tag and .type == "hysteria2")' "$CONFIG_FILE" >/dev/null || {
         printf '[错误] 找不到指定的 Hysteria2 节点。\n' >&2; return 1;
@@ -3999,6 +4012,7 @@ add_config() {
             printf '[错误] 节点名称已存在：%s\n' "$input_tag" >&2; return 1
         fi
         TAG=$(get_unique_tag "$input_tag")
+        require_unmanaged_tag "$TAG" || return 1
         if [ "$proto_idx" = 5 ]; then
             if [ -e "/etc/init.d/cloudflared-$TAG" ] || [ -L "/etc/init.d/cloudflared-$TAG" ] ||
                [ -e "/etc/systemd/system/cloudflared-$TAG.service" ] || [ -L "/etc/systemd/system/cloudflared-$TAG.service" ]; then
@@ -4328,6 +4342,7 @@ menu_edit_node() {
 
 modify_config() {
             local TAG="$1" node="$2" action="$3" TYPE OLD_PORT
+            require_unmanaged_tag "$TAG" || return 1
             TYPE=$(jq -er '.type' <<< "$node") || return 1
             OLD_PORT=$(jq -er '.listen_port' <<< "$node") || return 1
             load_secrets || return 1
@@ -4517,6 +4532,7 @@ modify_config() {
                     if ! [[ "$NEW_TAG" =~ ^[a-zA-Z0-9_-]+$ ]]; then echo -e "${RED}[错误] 错误：节点名称仅限字母、数字、短横线和下划线！${PLAIN}"; continue; fi
                     if [ "$TYPE" = socks ]; then socks_auth_valid "$NEW_TAG" "$(jq -r '.users[0].password' <<< "$node")" || { commit_config; return 1; }; fi
                     if jq -e --arg tag "$NEW_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then echo -e "${RED}[错误] 名称已存在！${PLAIN}"; if [ "$NON_INTERACTIVE" = 1 ]; then commit_config; return 1; fi; continue; fi
+                    require_unmanaged_tag "$NEW_TAG" || { commit_config; return 1; }
                     break
                 done
 
@@ -4589,6 +4605,7 @@ menu_delete_node() {
 del_config() {
         local TAG="${1:-$CLI_TAG}"
         local TYPE PORT node f_proto IS_ARGO=0
+        require_unmanaged_tag "$TAG" || return 1
         node=$(menu_node_snapshot "$TAG") || return 1
         PORT=$(jq -er '.listen_port' <<< "$node") || return 1
         TYPE=$(jq -r 'if .tls.reality.enabled then "vless" elif .transport.type=="xhttp" and .tls.alpn==["h3"] then "xhttp-h3" else "" end' <<< "$node") || return 1
@@ -6657,8 +6674,8 @@ kns_emit_result() {
     local operation="$1" id="$2" changed="$3" installed="$4" state="$5" health="$6"
     jq -cn --arg version "$KNS_ADAPTER_VERSION" --arg job "${KNS_JOB_ID:-}" --arg machine "${KNS_MACHINE_UUID:-}" \
         --arg runtime "${KNS_RUNTIME_ID:-$KNS_RUNTIME_DEFAULT}" --arg engine "$KNS_ENGINE" --arg operation "$operation" --arg id "$id" \
-        --arg state "$state" --arg health "$health" --argjson changed "$changed" --argjson installed "$installed" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",action:$operation,runtime:{engine:$engine,id:$runtime},instances:[{id:$id,installed:$installed,installState:$state,healthLevel:$health,changed:$changed}],artifactVersion:$version}'
+        --arg state "$state" --arg health "$health" --argjson changed "$changed" --argjson installed "$installed" --argjson node "${KNS_CLIENT:-null}" \
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",action:$operation,runtime:{engine:$engine,id:$runtime},instances:[{id:$id,installed:$installed,installState:$state,healthLevel:$health,changed:$changed} + (if $node.options.hopPorts then {options:$node.options} else {} end)],artifactVersion:$version}'
 }
 
 kns_instance_file() { printf '%s/%s.json\n' "$KNS_INSTANCES_DIR" "$1"; }
@@ -6878,7 +6895,7 @@ kns_update_xray_kernel() {
 
 kns_schema() {
     cat <<EOF
-{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"runtimes":[{"engine":"sing-box","id":"onebox-main"},{"engine":"xray","id":"onebox-xray"}],"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]},"vless-xhttp":{"transports":["tcp"],"security":"reality","runtime":"onebox-main"}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native","xhttpPath":"optional vless-xhttp path, default random","xhttpMode":"optional vless-xhttp mode auto, packet-up, stream-up or stream-one; default auto","paddingBytes":"optional vless-xhttp xPaddingBytes N, MIN-MAX or off; default 100-1000","encryption":"optional vless-xhttp VLESS Encryption none, native, xorpub or random; default native","encryptionAuth":"optional vless-xhttp encryption authentication x25519 or mlkem768; default x25519"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable release of the runtime kernel (sing-box or xray); instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
+{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"runtimes":[{"engine":"sing-box","id":"onebox-main"},{"engine":"xray","id":"onebox-xray"}],"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]},"vless-xhttp":{"transports":["tcp"],"security":"reality","runtime":"onebox-main"}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","hopPorts":"Hysteria2 UDP START-END, wildcard listeners only","hopInterval":"integer seconds 5..3600, default 30","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native","xhttpPath":"optional vless-xhttp path, default random","xhttpMode":"optional vless-xhttp mode auto, packet-up, stream-up or stream-one; default auto","paddingBytes":"optional vless-xhttp xPaddingBytes N, MIN-MAX or off; default 100-1000","encryption":"optional vless-xhttp VLESS Encryption none, native, xorpub or random; default native","encryptionAuth":"optional vless-xhttp encryption authentication x25519 or mlkem768; default x25519"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable release of the runtime kernel (sing-box or xray); instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
 EOF
 }
 
@@ -7034,7 +7051,7 @@ kns_status() {
     if [ "$installed" = true ] && [ "$enabled" = true ] && [ "$service" = active ] && command -v ss >/dev/null 2>&1 && ss -H -lntup "( sport = :$port )" 2>/dev/null | grep -q .; then health=L1; fi
     preview=$(kns_status_preview "$KNS_INSTANCE_ID" "$tag" "$port" "$(jq -er '.listen.transport | strings' "$file")" "$config_present") || preview='{"complete":false,"serviceImpact":"unknown","resources":[]}'
     jq -c --arg version "$KNS_ADAPTER_VERSION" --arg engine "$KNS_ENGINE" --arg service "$service" --arg health "$health" --argjson enabled "$enabled" --argjson installed "$installed" --argjson preview "$preview" \
-        '{schema:1,adapterVersion:$version,operation:"status",instance:{id,machineUuid,protocol,tag,listen,installed:$installed,enabled:$enabled,installState:(if $installed then (if $enabled then "installed" else "disabled" end) else "orphaned" end),serviceState:$service,healthLevel:$health,updatedAt,resources:$preview.resources,uninstallPreview:{complete:$preview.complete,serviceImpact:$preview.serviceImpact}} ,runtime:{engine:$engine,id:.runtimeId}}' "$file"
+        '(.client.options // {}) as $hop | {schema:1,adapterVersion:$version,operation:"status",instance:{id,machineUuid,protocol,tag,listen,installed:$installed,enabled:$enabled,installState:(if $installed then (if $enabled then "installed" else "disabled" end) else "orphaned" end),serviceState:$service,healthLevel:$health,updatedAt,resources:$preview.resources,uninstallPreview:{complete:$preview.complete,serviceImpact:$preview.serviceImpact}} ,runtime:{engine:$engine,id:.runtimeId}} | if .instance.protocol == "hysteria2" and $hop.hopPorts then .instance.options=($hop | {hopPorts,hopInterval}) else . end' "$file"
 }
 
 kns_current_kernel_version() {
@@ -7166,7 +7183,7 @@ kns_request_validate() {
          ((.instance.listenAddress // "::") | type == "string" and length > 0 and length <= 45) and
          (.instance.transport as $transport | (["tcp","udp","tcp+udp"] | index($transport)) != null) and
          (if ($action == "import" or $action == "claim") then (.instance.legacyTag | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) else ((.instance | has("legacyTag")) | not) end) and
-         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode","xhttpPath","xhttpMode","paddingBytes","encryption","encryptionAuth","paddingScheme","idleSessionCheckInterval","idleSessionTimeout","minIdleSession"]) | length == 0))
+         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","hopPorts","hopInterval","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode","xhttpPath","xhttpMode","paddingBytes","encryption","encryptionAuth","paddingScheme","idleSessionCheckInterval","idleSessionTimeout","minIdleSession"]) | length == 0))
        end) and
       (.report | type == "object" and ((keys - ["callback","oneTimeToken"]) | length == 0)) and
       (.report.callback | type == "string" and test("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/-]*$")) and
@@ -7223,6 +7240,24 @@ kns_request_validate() {
     case "$callback_host" in localhost|*.localhost|*.local) kns_emit_error invalid_request '回调必须使用可验证的 HTTPS 公网域名。'; return 1 ;; esac
     case "$KNS_COMMAND" in update-script|update-kernel) return 0 ;; esac
     case "$KNS_LISTEN_ADDR" in '::'|'0.0.0.0'|'127.0.0.1'|'::1') ;; *) kns_emit_error invalid_request 'listen.address 仅允许 ::、0.0.0.0、127.0.0.1 或 ::1。'; return 1 ;; esac
+    KNS_HOP_OPTIONS='{}'
+    if jq -e '.instance.options | has("hopPorts") or has("hopInterval")' "$request" >/dev/null; then
+        case "$KNS_COMMAND" in
+            install|reconfigure|reinstall|enable|disable|uninstall) ;;
+            *) kns_emit_error unsupported_port_hopping '不支持导入或接管跳跃节点。'; return 1 ;;
+        esac
+        if [ "$KNS_ENGINE:$KNS_PROTOCOL:$KNS_NETWORK" != sing-box:hysteria2:udp ] ||
+           { [ "$KNS_LISTEN_ADDR" != :: ] && [ "$KNS_LISTEN_ADDR" != 0.0.0.0 ]; }; then
+            kns_emit_error unsupported_port_hopping '端口跳跃仅支持监听 :: 或 0.0.0.0 的 sing-box Hysteria2 UDP。'; return 1
+        fi
+        KNS_HOP_OPTIONS=$(jq -ce '.instance.options | {hopPorts,hopInterval:(if has("hopInterval") then .hopInterval else 30 end)} |
+            select((.hopPorts | type=="string" and test("^[0-9-]+\\z")) and
+                   (.hopInterval | type=="number" and floor==. and .>=5 and .<=3600))' "$request") &&
+            valid_hopping_range "$(jq -r .hopPorts <<< "$KNS_HOP_OPTIONS")" &&
+            { (( KNS_LISTEN_PORT < BASH_REMATCH[1] || KNS_LISTEN_PORT > BASH_REMATCH[2] )); } || {
+                kns_emit_error invalid_request 'hopPorts 须为 1–65535 递增范围且不含监听端口，hopInterval 须为 5–3600 整数秒。'; return 1
+            }
+    fi
     case "$KNS_ENGINE:$KNS_PROTOCOL" in
       xray:vless-xhttp)
         case "$KNS_COMMAND" in
@@ -7246,6 +7281,7 @@ kns_request_validate() {
         fi
         valid_host "$KNS_SNI" || { kns_emit_error invalid_request 'Reality SNI 必须是有效域名。'; return 1; } ;;
       hysteria2:*|tuic:*|anytls:*|trojan:*|vmess:*)
+        if [ "$KNS_PROTOCOL" = hysteria2 ] && [ -z "$KNS_SNI" ]; then KNS_SNI="$DEFAULT_SELF_SNI"; fi
         valid_host "$KNS_SNI" || { kns_emit_error invalid_request '该协议需要有效的 TLS SNI 域名。'; return 1; } ;;
     esac
     if [ "$KNS_PROTOCOL" = shadowsocks ]; then
@@ -7472,7 +7508,7 @@ kns_generate_node() {
     esac
     local output_protocol="$KNS_PROTOCOL"
     KNS_CLIENT_PROTOCOL="$output_protocol"
-    KNS_CLIENT=$(jq -cn --argjson source "$KNS_CLIENT" --arg id "$KNS_INSTANCE_ID" --arg protocol "$output_protocol" \
+    KNS_CLIENT=$(jq -cn --argjson options "$KNS_HOP_OPTIONS" --argjson source "$KNS_CLIENT" --arg id "$KNS_INSTANCE_ID" --arg protocol "$output_protocol" \
         --arg transport "$KNS_NETWORK" --argjson port "$KNS_LISTEN_PORT" '
         {id:$id,protocol:$protocol,
          listen:{port:$port,transport:$transport},
@@ -7483,6 +7519,7 @@ kns_generate_node() {
                      elif ($source.credentials.password? != null) then {type:"password",value:$source.credentials.password}
                      else null end),
          resources:[{type:"configFragment",id:$id,owned:true,shared:false}]}
+        | if $options.hopPorts then .options=$options else . end
         | .credential |= (with_entries(select(.value != null)))
         | if .tls == null then del(.tls) else .tls |= (with_entries(select(.value != null))) end'
     ) || return 1
@@ -7502,6 +7539,35 @@ kns_callback() {
         --request POST --data-binary "@$payload" --output "$response" --write-out '%{http_code}' "$KNS_CALLBACK_URL" 2>/dev/null) || return 1
     [[ "$http_code" =~ ^2[0-9][0-9]$ ]] || return 1
     return 0
+}
+
+# Only an existing managed HY2 manifest may replace a live hopping entry.
+kns_check_hopping_owner() {
+    local tag="$1" file
+    file=$(kns_instance_file "$KNS_INSTANCE_ID")
+    hopping_load || { kns_emit_error invalid_state '无法读取端口跳跃记录。'; return 1; }
+    if jq -e --arg tag "$tag" 'has($tag)' <<< "$HOPPING_STATE" >/dev/null; then
+        [ -f "$file" ] && [ ! -L "$file" ] && jq -e --arg tag "$tag" '
+            .tag==$tag and .protocol=="hysteria2" and .client.options.hopPorts!=null' "$file" >/dev/null || {
+            kns_emit_error unsupported_port_hopping '拒绝覆盖非 KNS 托管的跳跃范围。'; return 1
+        }
+    fi
+}
+
+# Called inside the config transaction, after staging inbounds, before reload.
+kns_stage_hopping() {
+    local tag="$1" active="$2" options="$KNS_HOP_OPTIONS" range=off interval=30
+    [ "$KNS_ENGINE" = sing-box ] || return 0
+    if [ "$active" = true ]; then
+        if [ "$KNS_COMMAND" = enable ]; then
+            options=$(jq -ce '.client.options // {}' "$KNS_INSTANCE_FILE") || { kns_restore; kns_emit_error invalid_state '无法读取跳跃配置。'; return 1; }
+        fi
+        range=$(jq -r '.hopPorts // "off"' <<< "$options")
+        interval=$(jq -r '.hopInterval // 30' <<< "$options")
+    fi
+    if ! hopping_stage "$tag" "$range" "$interval"; then
+        kns_restore; kns_emit_error hopping_failed '跳跃端口冲突或规则配置失败，已尝试回滚。'; return 1
+    fi
 }
 
 kns_require_no_hopping() {
@@ -7800,8 +7866,8 @@ kns_commit_after_callback() {
 kns_apply() {
     local request_hash old_hash old_tag old_action old_port old_network tmp manifest listen_json inbound_json conflict installed=false changed=true reuse_existing=0
     KNS_TAG="kns-${KNS_INSTANCE_ID}"; KNS_INSTANCE_FILE=$(kns_instance_file "$KNS_INSTANCE_ID")
-    kns_require_no_hopping "$KNS_TAG" || return 1
-    if [ "$KNS_NETWORK" != tcp ] && hopping_port_reserved "$KNS_LISTEN_PORT"; then
+    kns_check_hopping_owner "$KNS_TAG" || return 1
+    if [ "$KNS_NETWORK" != tcp ] && jq -e --arg tag "$KNS_TAG" --argjson p "$KNS_LISTEN_PORT"         'del(.[$tag]) | any(.[]; .start <= $p and $p <= .end)' <<< "$HOPPING_STATE" >/dev/null; then
         kns_emit_error port_in_use '监听端口位于 OneBox 已保留的 UDP 跳跃范围内。'; return 1
     fi
     request_hash=$(jq -cS '{machineUuid,runtime,instance} | .runtime.engine //= "sing-box"' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算请求摘要。'; return 1; }
@@ -7871,6 +7937,7 @@ kns_apply() {
             fi
         fi
         kns_cfg_apply '.inbounds = ([.inbounds[] | select(.tag != $tag)] + [$inbound])' --arg tag "$KNS_TAG" --argjson inbound "$KNS_INBOUND" || { kns_restore; kns_emit_error config_invalid '生成或写入 sing-box 配置失败，已尝试回滚。'; return 1; }
+        kns_stage_hopping "$KNS_TAG" true || return 1
         if ! kns_reload; then
             kns_restore
             kns_emit_error service_reload_failed '配置校验或共享服务重载失败，已尝试回滚。'; return 1
@@ -7908,7 +7975,7 @@ kns_uninstall() {
     tag=$(jq -er '.tag' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝删除 tag 与 instance_id 不匹配的实例。'; return 1; }
     kns_manifest_engine_ok "$file" || { kns_emit_error instance_conflict '实例属于另一个运行时。'; return 1; }
-    kns_require_no_hopping "$tag" || return 1
+    kns_check_hopping_owner "$tag" || return 1
     [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
     port=$(jq -r '.listen.port' "$file")
     network=$(jq -r '.listen.transport' "$file")
@@ -7924,6 +7991,7 @@ kns_uninstall() {
     kns_engine_remove_state "$port" || { kns_restore; kns_emit_error state_write_failed '无法清理节点密钥记录。'; return 1; }
     rm -f -- "$file" || { kns_restore; kns_emit_error state_write_failed '移除实例登记文件失败，已尝试回滚。'; return 1; }
     rm -f -- "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.cer" "$KNS_CERTS_DIR/${KNS_INSTANCE_ID}.key" || { kns_restore; kns_emit_error state_write_failed '移除实例证书失败，已尝试回滚。'; return 1; }
+    kns_stage_hopping "$tag" false || return 1
     if ! kns_reload; then
         kns_restore
         kns_emit_error service_reload_failed '卸载后配置校验或服务重载失败，已尝试回滚。'; return 1
@@ -7944,7 +8012,7 @@ kns_toggle() {
     tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝修改 tag 与 instance_id 不匹配的实例。'; return 1; }
     kns_manifest_engine_ok "$file" || { kns_emit_error instance_conflict '实例属于另一个运行时。'; return 1; }
-    kns_require_no_hopping "$tag" || return 1
+    kns_check_hopping_owner "$tag" || return 1
     [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
     inbound=$(jq -c '.inbound' "$file") || return 1
     [ "$inbound" != null ] || { kns_emit_error invalid_state '实例登记文件缺少配置片段。'; return 1; }
@@ -7984,6 +8052,7 @@ kns_toggle() {
         kns_cfg_apply '.inbounds = ([.inbounds[]? | select(.tag != $tag)] + [$inbound])' --arg tag "$tag" --argjson inbound "$inbound" || { kns_restore; kns_emit_error config_invalid '启用目标实例失败，已尝试回滚。'; return 1; }
         updated=true
     fi
+    kns_stage_hopping "$tag" "$updated" || return 1
     if ! kns_reload; then
         kns_restore
         kns_emit_error service_reload_failed '实例状态变更后配置校验或共享服务重载失败，已尝试回滚。'; return 1

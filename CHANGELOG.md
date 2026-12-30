@@ -2,6 +2,11 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.22] - 2026-12-30
+
+- KNS 受管 Hysteria2 节点支持 UDP 端口跳跃，校验范围、间隔和端口冲突，防止独立命令修改受管配置。新装继续使用 MiChongs sing-box 单核。
+- 隔离环境控制面 6 步通过；真实客户端和服务端通过用户态 UDP 转发跨 4 个端口下载 6 MiB 成功。真实 nftables 规则和重启恢复未实测。
+
 ## [1.0.21] - 2026-12-22
 
 - 新增网页命令生成器、容器入口和 SBX 迁移说明；支持 XHTTP H3、H23、SOCKS5 和 AnyTLS Reality。KNS 自动优选失败时回退至 www.viewsonic.com。
